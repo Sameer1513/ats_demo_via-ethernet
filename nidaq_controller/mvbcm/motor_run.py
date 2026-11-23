@@ -1,16 +1,12 @@
 """MTR-05 motor run time.
  
-imtr on NI-9266 ao4 is held at 12 mA (50 A on the 4–20 mA scale) for
+imtr on NI-9266 ao4 is held at 12 mA for 1, 3, 5, and 10 s, then
 
-1, 3, 5, and 10 s, then returned to 0 mA. The score is the board's
+returned to 0 mA. The score is b7.motor_run_last_ms against ±0.1% of
 
-completed-run timer, b7.motor_run_last_ms.
- 
-The ±0.1% band is unchanged when it is at least ±6 ms (5 s and 10 s).
+the commanded interval. The commanded time is the limit. The time the
 
-1 s and 3 s use ±6 ms. An on-demand NI-9266 write moves the edges by a
-
-few milliseconds, which is more than ±1 ms.
+output happened to stay high is only printed.
 
 """
  
@@ -33,10 +29,6 @@ MOTOR_MA = 12.0
 RUNS_S = (1.0, 3.0, 5.0, 10.0)
 
 TOL_FRACTION = 0.001
-
-# On-demand ao4 writes jitter by a few ms. ±0.1% of 1 s is only ±1 ms.
-
-AO_JITTER_MS = 6.0
 
 POLL_S = 0.5
 
@@ -140,27 +132,29 @@ def run_motor_run(
                 pass
  
  
-def _run_one(board, current, current_channels, seconds, step, fetch, should_stop) -> dict:
+def _pulse(current, current_channels, seconds, should_stop) -> float:
 
-    tol_ms = max(seconds * 1000.0 * TOL_FRACTION, AO_JITTER_MS)
-
-    try:
-
-        before = fetch(board)
-
-        before_count = int(b7_value(before, "motor_run_count"))
-
-    except (LiveError, TypeError, ValueError) as exc:
-
-        return _result(str(step), f"{seconds:.3f}", "", "", "", "FAIL", str(exc))
+    """Hold MOTOR_MA for `seconds`.
  
+    ao4 stays at the old level until write() returns, so the 0 mA write
+
+    is started one rising-write early. That interval is the DAQ call,
+
+    not the board timer. Returns how long the output was actually high.
+
+    """
+
+    t_call = time.perf_counter()
+
     current.write(_levels(current_channels, MOTOR_MA))
 
     t_high = time.perf_counter()
 
+    write_s = t_high - t_call
+
     try:
 
-        _wait_until(t_high + seconds, should_stop)
+        _wait_until(t_high + seconds - write_s, should_stop)
 
         current.write(_levels(current_channels, 0.0))
 
@@ -175,36 +169,49 @@ def _run_one(board, current, current_channels, seconds, step, fetch, should_stop
             pass
 
         raise
+
+    return time.perf_counter() - t_high
  
-    held_s = time.perf_counter() - t_high
-
-    expect_ms = held_s * 1000.0
-
-    low_ms = round(expect_ms - tol_ms)
-
-    high_ms = round(expect_ms + tol_ms)
-
-    low_s = low_ms / 1000.0
-
-    high_s = high_ms / 1000.0
-
-    stimulus = f"{held_s:.3f}"
-
-    low_txt = f"{low_s:.3f}"
-
-    high_txt = f"{high_s:.3f}"
  
-    payload = _poll_completed(
+def _run_one(board, current, current_channels, seconds, step, fetch, should_stop) -> dict:
 
-        fetch, board, before_count, should_stop, time.perf_counter() + SETTLE_S,
+    expect_ms = seconds * 1000.0
 
-    )
+    tol_ms = expect_ms * TOL_FRACTION
+
+    low_ms = expect_ms - tol_ms
+
+    high_ms = expect_ms + tol_ms
+
+    stimulus = f"{seconds:.3f}"
+
+    low_txt = f"{low_ms / 1000.0:.3f}"
+
+    high_txt = f"{high_ms / 1000.0:.3f}"
+ 
+    try:
+
+        before = fetch(board)
+
+        before_count = int(b7_value(before, "motor_run_count"))
+
+    except (LiveError, TypeError, ValueError) as exc:
+
+        return _result(str(step), stimulus, "", low_txt, high_txt, "FAIL", str(exc))
+ 
+    held_s = _pulse(current, current_channels, seconds, should_stop)
 
     note = (
 
         f"imtr {MOTOR_MA:.0f} mA commanded {seconds:.3f} s, "
 
-        f"held {stimulus} s"
+        f"ao high {held_s:.3f} s"
+
+    )
+ 
+    payload = _poll_completed(
+
+        fetch, board, before_count, should_stop, time.perf_counter() + SETTLE_S,
 
     )
 
@@ -221,14 +228,12 @@ def _run_one(board, current, current_channels, seconds, step, fetch, should_stop
     except (LiveError, TypeError, ValueError) as exc:
 
         return _result(str(step), stimulus, "", low_txt, high_txt, "FAIL", f"{note}; {exc}")
-
-    measured_ms = round(last_ms)
-
-    measured_s = measured_ms / 1000.0
+ 
+    measured_s = last_ms / 1000.0
 
     counted = count >= before_count + 1
 
-    ok = counted and in_limits(measured_ms, low_ms, high_ms)
+    ok = counted and in_limits(last_ms, low_ms, high_ms)
 
     detail = (
 
