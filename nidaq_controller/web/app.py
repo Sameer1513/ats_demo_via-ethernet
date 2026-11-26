@@ -1417,33 +1417,47 @@ def _launch_mvbcm_event(di, mi, board, device_name, label, runner_name):
                 from nidaq_controller.mvbcm.emc import run_emc as run
             elif runner_name == 'motor':
                 from nidaq_controller.mvbcm.motor_run import run_motor_run as run
+            elif runner_name == 'fault_no_trip':
+                from nidaq_controller.mvbcm.fault_current import (
+                    run_fault_current_without_trip as run,
+                )
             else:
                 from nidaq_controller.mvbcm.fault_current import run_fault_current as run
 
             _stop_module_ao(di, mi)
             _stop_modules_by_product('9264')
             voltage_device = find_9264()
-            channels = default_trip_channels()
-            prefer = device_name_from_channels(channels or {}) or "Dev9"
-            trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
-            dio = get_dio_controller(trip_di, trip_mi, trip_mod)
+            if runner_name != 'fault_no_trip':
+                channels = default_trip_channels()
+                prefer = device_name_from_channels(channels or {}) or "Dev9"
+                trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
+                dio = get_dio_controller(trip_di, trip_mi, trip_mod)
             add_log(f"MV BCM {label} on {device_name} -> {board}")
 
             def _on_row(row):
                 with _mvbcm_lock:
                     _mvbcm_state['rows'].append(row)
 
-            rows = run(
-                board,
-                voltage_device=voltage_device,
-                current_device=device_name,
-                channels=channels,
-                module=trip_mod,
-                controller_factory=lambda _m: dio,
-                timeout=5.0,
-                on_row=_on_row,
-                should_stop=_should_stop,
-            )
+            if runner_name == 'fault_no_trip':
+                rows = run(
+                    board,
+                    voltage_device=voltage_device,
+                    timeout=5.0,
+                    on_row=_on_row,
+                    should_stop=_should_stop,
+                )
+            else:
+                rows = run(
+                    board,
+                    voltage_device=voltage_device,
+                    current_device=device_name,
+                    channels=channels,
+                    module=trip_mod,
+                    controller_factory=lambda _m: dio,
+                    timeout=5.0,
+                    on_row=_on_row,
+                    should_stop=_should_stop,
+                )
             if _should_stop():
                 stopped = True
                 raise MvbcmStopped('stopped by user')
@@ -1539,6 +1553,36 @@ def api_mvbcm_fault_current():
                 _mvbcm_state['done'] = True
                 _mvbcm_state['error'] = str(e)
         return _api_error('MV BCM fault current', e, di=di, mi=mi)
+
+
+@app.route('/api/mvbcm/fault-current-no-trip', methods=['POST'])
+def api_mvbcm_fault_current_no_trip():
+    """API: Play fault-current levels without operating the breaker."""
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        started, err = _begin_mvbcm_event(data)
+        if err:
+            return err
+        di, mi, board, device_name = started
+        _launch_mvbcm_event(
+            di, mi, board, device_name, 'fault current (without trip)', 'fault_no_trip',
+        )
+        return jsonify({
+            'started': True,
+            'fault_current_without_trip': True,
+            'board': board,
+            'device': device_name,
+        })
+    except Exception as e:
+        with _mvbcm_lock:
+            if _mvbcm_state['running'] and not _mvbcm_state['rows']:
+                _mvbcm_state['running'] = False
+                _mvbcm_state['done'] = True
+                _mvbcm_state['error'] = str(e)
+        return _api_error('MV BCM fault current without trip', e, di=di, mi=mi)
 
 
 @app.route('/api/mvbcm/close-event', methods=['POST'])

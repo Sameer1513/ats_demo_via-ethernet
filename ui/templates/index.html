@@ -1743,6 +1743,7 @@
                     </label>
                     <button class="btn-warning btn-sm" id="mvbcm_run_${di}_${mi}" onclick="runMvbcm(${di},${mi})">Run</button>
                     <button class="btn-warning btn-sm" id="mvbcm_faultcur_${di}_${mi}" onclick="runMvbcmEvent(${di},${mi},'fault-current','Fault current')">Fault current</button>
+                    <button class="btn-warning btn-sm" id="mvbcm_faultcur_notrip_${di}_${mi}" onclick="runMvbcmEvent(${di},${mi},'fault-current-no-trip','Fault current (without trip)')">Fault Current (without trip)</button>
                     <button class="btn-warning btn-sm" id="mvbcm_closeev_${di}_${mi}" onclick="runMvbcmEvent(${di},${mi},'close-event','Close event')">Close event</button>
                     <button class="btn-warning btn-sm" id="mvbcm_emc_${di}_${mi}" onclick="runMvbcmEvent(${di},${mi},'emc','EMC')">EMC</button>
                     <button class="btn-warning btn-sm" id="mvbcm_motor_${di}_${mi}" onclick="runMvbcmEvent(${di},${mi},'motor-run','Motor run')">Motor run</button>
@@ -2249,6 +2250,7 @@
             const logEl = document.getElementById(`mvbcm_log_${di}_${mi}`);
             const runBtn = document.getElementById(`mvbcm_run_${di}_${mi}`);
             const faultBtn = document.getElementById(`mvbcm_faultcur_${di}_${mi}`);
+            const faultNoTripBtn = document.getElementById(`mvbcm_faultcur_notrip_${di}_${mi}`);
             const closeBtn = document.getElementById(`mvbcm_closeev_${di}_${mi}`);
             const emcBtn = document.getElementById(`mvbcm_emc_${di}_${mi}`);
             const motorBtn = document.getElementById(`mvbcm_motor_${di}_${mi}`);
@@ -2256,6 +2258,7 @@
             if (!statusEl) return false;
             if (runBtn) runBtn.disabled = !!data.running;
             if (faultBtn) faultBtn.disabled = !!data.running;
+            if (faultNoTripBtn) faultNoTripBtn.disabled = !!data.running;
             if (closeBtn) closeBtn.disabled = !!data.running;
             if (emcBtn) emcBtn.disabled = !!data.running;
             if (motorBtn) motorBtn.disabled = !!data.running;
@@ -2422,6 +2425,7 @@
             const statusEl = document.getElementById(`mvbcm_status_${di}_${mi}`);
             const runBtn = document.getElementById(`mvbcm_run_${di}_${mi}`);
             const faultBtn = document.getElementById(`mvbcm_faultcur_${di}_${mi}`);
+            const faultNoTripBtn = document.getElementById(`mvbcm_faultcur_notrip_${di}_${mi}`);
             const closeBtn = document.getElementById(`mvbcm_closeev_${di}_${mi}`);
             const emcBtn = document.getElementById(`mvbcm_emc_${di}_${mi}`);
             const motorBtn = document.getElementById(`mvbcm_motor_${di}_${mi}`);
@@ -2431,6 +2435,7 @@
             }
             if (runBtn) runBtn.disabled = true;
             if (faultBtn) faultBtn.disabled = true;
+            if (faultNoTripBtn) faultNoTripBtn.disabled = true;
             if (closeBtn) closeBtn.disabled = true;
             if (emcBtn) emcBtn.disabled = true;
             if (motorBtn) motorBtn.disabled = true;
@@ -2454,6 +2459,7 @@
                 if (statusEl) statusEl.textContent = 'Idle';
                 if (runBtn) runBtn.disabled = false;
                 if (faultBtn) faultBtn.disabled = false;
+                if (faultNoTripBtn) faultNoTripBtn.disabled = false;
                 if (closeBtn) closeBtn.disabled = false;
                 if (emcBtn) emcBtn.disabled = false;
                 if (motorBtn) motorBtn.disabled = false;
@@ -2476,6 +2482,7 @@
             const statusEl = document.getElementById(`mvbcm_status_${di}_${mi}`);
             const runBtn = document.getElementById(`mvbcm_run_${di}_${mi}`);
             const faultBtn = document.getElementById(`mvbcm_faultcur_${di}_${mi}`);
+            const faultNoTripBtn = document.getElementById(`mvbcm_faultcur_notrip_${di}_${mi}`);
             const closeBtn = document.getElementById(`mvbcm_closeev_${di}_${mi}`);
             const emcBtn = document.getElementById(`mvbcm_emc_${di}_${mi}`);
             const motorBtn = document.getElementById(`mvbcm_motor_${di}_${mi}`);
@@ -2483,6 +2490,7 @@
             if (statusEl) statusEl.textContent = `Starting ${label}…`;
             if (runBtn) runBtn.disabled = true;
             if (faultBtn) faultBtn.disabled = true;
+            if (faultNoTripBtn) faultNoTripBtn.disabled = true;
             if (closeBtn) closeBtn.disabled = true;
             if (emcBtn) emcBtn.disabled = true;
             if (motorBtn) motorBtn.disabled = true;
@@ -2496,6 +2504,7 @@
                 if (statusEl) statusEl.textContent = 'Idle';
                 if (runBtn) runBtn.disabled = false;
                 if (faultBtn) faultBtn.disabled = false;
+                if (faultNoTripBtn) faultNoTripBtn.disabled = false;
                 if (closeBtn) closeBtn.disabled = false;
                 if (emcBtn) emcBtn.disabled = false;
                 if (motorBtn) motorBtn.disabled = false;
