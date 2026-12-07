@@ -22,8 +22,10 @@ Supports:
 import sys
 import os
 import json
+import math
 import time
 import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -44,6 +46,25 @@ from daq_io.output import (
     convert_to_output_level,
 )
 from daq_io.digital_io import DigitalIOController
+from mvbcm.live import (
+    IPH_CALIBRATION_CHANNELS,
+    OFFSET_CALIBRATION_CHANNELS,
+    capture_iph_offset_value,
+    capture_offset_values,
+    fetch_calibration,
+    fetch_config,
+    fetch_live,
+    plan_automatic_calibration,
+    put_calibration,
+    validate_offset_config,
+    validate_iph_config,
+)
+from mvbcm.calibration import (
+    build_calibration_payload,
+    capture_point_measurements,
+    new_draft,
+    process_point,
+)
 from daq_io.di_waveform import build_close_waveform, build_trip_waveform
 from constants import (
     DEFAULT_HOST, DEFAULT_LOG_LEVEL, DEFAULT_SAMPLE_RATE,
@@ -90,6 +111,69 @@ _mvbcm_state = {
     'device_idx': None,
     'module_idx': None,
     'board': '',
+    'device': '',
+}
+_OFFSET_AO_CHANNELS = ('ao0', 'ao1', 'ao2', 'ao4')
+_OFFSET_OUTPUT_MA = 12.0
+_OFFSET_REFERENCE_POINTS_MA = (4.0, 8.0, 12.0, 16.0, 20.0)
+_OFFSET_ADC_FULL_SCALE_V = 4.752
+_OFFSET_SETTLE_S = 2.0
+_OFFSET_BROWSER_ACK_TIMEOUT_S = 20.0
+_OFFSET_BROWSER_PROTOCOL = 'current-plus-iph-v2'
+_IPH_AO_CHANNEL = 'ao0'
+_IPH_AC_FREQUENCY_HZ = 50.0
+_IPH_ADC_FULL_SCALE_V = 3.33
+_IPH_REFERENCE_POINTS = (
+    {'reference_mv': 0.0, 'output_vrms': 0.0, 'expected_vadc': 0.0},
+    {'reference_mv': 83.25, 'output_vrms': 0.91575, 'expected_vadc': 0.831},
+    {'reference_mv': 166.5, 'output_vrms': 1.8315, 'expected_vadc': 1.665},
+    {'reference_mv': 249.75, 'output_vrms': 2.74725, 'expected_vadc': 2.4975},
+    {'reference_mv': 333.0, 'output_vrms': 3.663, 'expected_vadc': 3.33},
+)
+_offset_calibration_state_lock = threading.Lock()
+_offset_calibration_state_changed = threading.Condition(_offset_calibration_state_lock)
+_offset_calibration_state = {
+    'run_id': '',
+    'running': False,
+    'done': False,
+    'stage': 'idle',
+    'signals': list(OFFSET_CALIBRATION_CHANNELS),
+    'calibration_phase': 'current',
+    'signal_channels': {
+        signal: f'CH{channel_id}'
+        for signal, channel_id in OFFSET_CALIBRATION_CHANNELS.items()
+    },
+    'signal_status': 'Waiting',
+    'browser_page_status': 'Not used by direct API calibration',
+    'browser_selection_status': 'unused',
+    'browser_capture_status': 'unused',
+    'browser_page_error': '',
+    'board_api_status': 'Waiting for MV BCM API',
+    'outputs': [
+        {'channel': channel, 'value_ma': _OFFSET_OUTPUT_MA}
+        for channel in _OFFSET_AO_CHANNELS
+    ],
+    'output_status': 'Waiting',
+    'settling_status': 'Waiting',
+    'settling_remaining_s': 0.0,
+    'capture_status': 'Waiting',
+    'offsets': [],
+    'point_number': 0,
+    'current_reference_ma': None,
+    'current_reference_mv': None,
+    'current_output_vrms': None,
+    'point_unit': 'mA',
+    'point_status': 'Waiting',
+    'browser_point_status': 'unused',
+    'point_measurements': [],
+    'calibration_apply_status': 'Waiting',
+    'browser_apply_status': 'unused',
+    'calibration_drafts': {},
+    'error': '',
+    'board': '',
+    'device_idx': None,
+    'module_idx': None,
+    'iph_module_idx': None,
     'device': '',
 }
 
@@ -180,6 +264,43 @@ def get_controller(device_idx: int, module_idx: int):
         return None, None, f"Module not found (index {module_idx} out of range)"
     
     return device, device.modules[module_idx], None
+
+
+def _find_iph_output_module(device_idx: int):
+    """Find the NI-9264 in the selected chassis for the IPH calibration phase."""
+    devices = device_manager.get_all_devices()
+    if device_idx < 0 or device_idx >= len(devices):
+        raise RuntimeError(f"Device not found (index {device_idx} out of range)")
+    device = devices[device_idx]
+    modules = list(device.modules or [])
+    if not modules and '9264' in (device.product_type or '').upper():
+        modules = [device]
+    candidates = [
+        (module_idx, module)
+        for module_idx, module in enumerate(modules)
+        if '9264' in (module.product_type or '').upper()
+    ]
+    if len(candidates) != 1:
+        raise RuntimeError(
+            "Automatic IPH calibration requires exactly one NI-9264 in the selected cDAQ chassis"
+        )
+    module_idx, module = candidates[0]
+    if not module.ao_channels:
+        raise RuntimeError("The NI-9264 has no analog output channels")
+    controller = get_ao_controller(device_idx, module_idx, module)
+    channel = controller._resolve_channel(_IPH_AO_CHANNEL)
+    if channel is None:
+        raise RuntimeError("The NI-9264 is missing AO0 for IPH calibration")
+    output_key = _ao_task_key(device_idx, module_idx, channel)
+    prefix = f'ao_{device_idx}_{module_idx}_'
+    if any(
+        task_key.startswith(prefix) and task_key != output_key
+        for task_key in _active_ao_tasks
+    ):
+        raise RuntimeError(
+            'Stop other active NI-9264 analog outputs before using AO0 for IPH calibration'
+        )
+    return device_idx, module_idx, device, module
 
 
 def get_dio_controller(device_idx: int, module_idx: int, module):
@@ -995,6 +1116,954 @@ def api_mvbcm_status():
             'board': _mvbcm_state['board'],
             'device': _mvbcm_state['device'],
         })
+
+
+def _update_offset_calibration_state(**updates) -> None:
+    with _offset_calibration_state_lock:
+        _offset_calibration_state.update(updates)
+
+
+def _start_offset_current_output(
+    controller,
+    module,
+    resolved_channels: list[str],
+    di: int,
+    mi: int,
+    current_ma: float,
+) -> str:
+    task_manager.clear_last_error()
+    prefix = f'ao_{di}_{mi}_'
+    task_names = {
+        task_name
+        for task_key, task_name in _active_ao_tasks.items()
+        if task_key.startswith(prefix)
+    }
+    for task_name in task_names:
+        controller.stop_output(task_name)
+        _remove_ao_task_refs(task_name)
+    controller.stop_all_outputs()
+    for channel in resolved_channels:
+        _clear_ao_channel_tasks(module.name, channel)
+
+    task_name = controller.start_dc_output_multi(
+        _OFFSET_AO_CHANNELS,
+        [current_ma / MILLIAMPS_TO_AMPS] * len(_OFFSET_AO_CHANNELS),
+        output_mode=OutputMode.CURRENT,
+        current_min=0.0,
+        current_max=0.02,
+    )
+    if not task_name:
+        raise RuntimeError(_ao_error_message())
+
+    for channel in resolved_channels:
+        task_key = _ao_task_key(di, mi, channel)
+        _active_ao_tasks[task_key] = task_name
+    return task_name
+
+
+def _start_iph_ac_output(controller, module, di: int, mi: int, output_vrms: float) -> str:
+    task_manager.clear_last_error()
+    prefix = f'ao_{di}_{mi}_'
+    channel = controller._resolve_channel(_IPH_AO_CHANNEL)
+    if not channel:
+        raise RuntimeError('The NI-9264 is missing AO0 for IPH calibration')
+    output_key = _ao_task_key(di, mi, channel)
+    other_channels = [
+        task_key for task_key in _active_ao_tasks
+        if task_key.startswith(prefix) and task_key != output_key
+    ]
+    if other_channels:
+        raise RuntimeError(
+            'Stop other active NI-9264 analog outputs before using AO0 for IPH calibration'
+        )
+    task_names = {
+        task_name
+        for task_key, task_name in _active_ao_tasks.items()
+        if task_key.startswith(prefix)
+    }
+    for task_name in task_names:
+        controller.stop_output(task_name)
+        _remove_ao_task_refs(task_name)
+    controller.stop_all_outputs()
+
+    _clear_ao_channel_tasks(module.name, channel)
+    peak_v = convert_to_output_level(
+        output_vrms, SignalType.AC, 'vrms', WaveformType.SINE
+    )
+    task_name = controller.start_ac_output(
+        channel,
+        waveform=WaveformType.SINE,
+        frequency=_IPH_AC_FREQUENCY_HZ,
+        amplitude=peak_v,
+        output_mode=OutputMode.VOLTAGE,
+    )
+    if not task_name:
+        raise RuntimeError(_ao_error_message())
+    _active_ao_tasks[_ao_task_key(di, mi, channel)] = task_name
+    return task_name
+
+
+def _wait_for_offset_settle(reference: float, unit: str = 'mA') -> None:
+    _update_offset_calibration_state(
+        settling_status=f'Waiting 2 seconds at {reference:g} {unit}',
+        settling_remaining_s=_OFFSET_SETTLE_S,
+    )
+    deadline = time.monotonic() + _OFFSET_SETTLE_S
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        _update_offset_calibration_state(settling_remaining_s=remaining)
+        if remaining <= 0:
+            _update_offset_calibration_state(
+                settling_status='Settled for 2 seconds',
+                settling_remaining_s=0.0,
+            )
+            return
+        time.sleep(min(0.1, remaining))
+
+
+def _validate_offset_tolerance(offsets: list[dict], full_scale: float) -> None:
+    for offset in offsets:
+        if abs(offset['offset_v']) > full_scale * 0.01:
+            raise RuntimeError(
+                f"{offset['signal'].upper()} offset is outside the MV BCM page's "
+                "±1% tolerance"
+            )
+
+
+def _capture_group_point(
+    board: str,
+    config: dict,
+    signals: list[str],
+    kind: str,
+    reference: float,
+    reference_unit: str,
+    point_number: int,
+    reference_ma: float | None = None,
+    reference_mv: float | None = None,
+    output_vrms: float | None = None,
+) -> list[dict]:
+    measurements = capture_point_measurements(
+        config, fetch_live(board, timeout=5.0), signals, kind, reference
+    )
+    with _offset_calibration_state_lock:
+        state = _offset_calibration_state
+        drafts = state.setdefault('calibration_drafts', {})
+        process_point(drafts, signals, reference, measurements)
+        point_record = {
+            'point_number': point_number,
+            'measurements': measurements,
+        }
+        if reference_ma is not None:
+            point_record['reference_ma'] = reference_ma
+        if reference_mv is not None:
+            point_record['reference_mv'] = reference_mv
+        if output_vrms is not None:
+            point_record['output_vrms'] = output_vrms
+        state['point_measurements'].append(point_record)
+        state['point_status'] = (
+            f"Captured {reference:g} {reference_unit} point "
+            f"{point_number}/5 using GET /api/live"
+        )
+        state['capture_status'] = (
+            f"Captured {reference:g} {reference_unit} measured point from GET /api/live"
+        )
+    return measurements
+
+
+def _apply_calibration_group(board: str, signals: list[str]) -> dict:
+    current_calibration = fetch_calibration(board, timeout=5.0)
+    with _offset_calibration_state_lock:
+        drafts = {
+            signal: dict(_offset_calibration_state['calibration_drafts'][signal])
+            for signal in signals
+        }
+        for draft in drafts.values():
+            draft['points'] = [dict(point) for point in draft['points']]
+    payload = build_calibration_payload(current_calibration, signals, drafts)
+    with _offset_calibration_state_lock:
+        phase = _offset_calibration_state['calibration_phase']
+    apply_stage = 'applying_iph_calibration' if phase == 'iph' else 'applying_calibration'
+    _update_offset_calibration_state(
+        stage=apply_stage,
+        calibration_apply_status='Sending complete calibration to PUT /api/calibration',
+        board_api_status='Applying calibration through MV BCM API',
+    )
+    applied = put_calibration(board, payload, timeout=10.0)
+    _update_offset_calibration_state(
+        calibration_apply_status=(
+            'PUT acknowledged; saved data verified by GET /api/calibration'
+        ),
+        board_api_status='Calibration write and saved-data readback verified',
+    )
+    return applied
+
+
+def _run_iph_calibration_phase(
+    board: str,
+    config: dict,
+    device_idx: int,
+    module_idx: int,
+    device,
+    module,
+) -> None:
+    validate_iph_config(config)
+    controller = get_ao_controller(device_idx, module_idx, module)
+    channel = controller._resolve_channel(_IPH_AO_CHANNEL)
+    if not channel:
+        raise RuntimeError('The NI-9264 is missing AO0 for IPH calibration')
+
+    _update_offset_calibration_state(
+        calibration_phase='iph',
+        signals=['iph'],
+        stage='selecting_signals',
+        signal_status='Selected IPH (CH4) for direct API calibration',
+        board_api_status='Using GET /api/config and GET /api/live',
+        point_number=0,
+        current_reference_ma=None,
+        current_reference_mv=None,
+        current_output_vrms=None,
+        point_unit='mV',
+        output_status=f'Preparing {device.name}/{module.name} AO0 for IPH',
+        point_status='Waiting',
+        calibration_apply_status='Waiting',
+    )
+
+    with _ao_module_lock(device_idx, module_idx):
+        _update_offset_calibration_state(
+            stage='applying_iph_offset',
+            output_status='Applying 0 Vrms AC to NI-9264 AO0',
+            outputs=[{'channel': 'AO0', 'value_vrms': 0.0}],
+            settling_status='Waiting',
+            settling_remaining_s=_OFFSET_SETTLE_S,
+        )
+        task_name = _start_iph_ac_output(
+            controller, module, device_idx, module_idx, 0.0
+        )
+        _update_offset_calibration_state(stage='settling_iph_offset')
+        _wait_for_offset_settle(0.0, 'Vrms')
+        if not controller.is_output_active(task_name):
+            raise RuntimeError('The 0 Vrms output task stopped before IPH offset capture')
+
+        _update_offset_calibration_state(
+            stage='capturing_iph_offset',
+            settling_status='Settled for 2 seconds',
+            settling_remaining_s=0.0,
+            capture_status='Reading IPH live ADC value at 0 Vrms',
+        )
+        offset = capture_iph_offset_value(config, fetch_live(board, timeout=5.0))
+        if abs(offset['offset_v']) > _IPH_ADC_FULL_SCALE_V * 0.01:
+            raise RuntimeError(
+                'IPH zero offset is outside the MV BCM page tolerance '
+                f'(measured {offset["offset_v"]:.6f} Vadc)'
+            )
+        with _offset_calibration_state_lock:
+            _offset_calibration_state['calibration_drafts']['iph'] = new_draft(
+                offset['offset_v']
+            )
+            _offset_calibration_state['offsets'].append(offset)
+        _update_offset_calibration_state(
+            stage='capturing_iph_offset',
+            capture_status='IPH zero offset captured from GET /api/live',
+            board_api_status='IPH offset read from the MV BCM live API',
+        )
+
+        for point_number, point in enumerate(_IPH_REFERENCE_POINTS, 1):
+            reference_mv = point['reference_mv']
+            output_vrms = point['output_vrms']
+            _update_offset_calibration_state(
+                stage='applying_iph_reference',
+                point_number=point_number,
+                current_reference_ma=None,
+                current_reference_mv=reference_mv,
+                current_output_vrms=output_vrms,
+                point_unit='mV',
+                point_status=(
+                    f'Applying IPH point {point_number}/5 at {reference_mv:g} mV'
+                ),
+                output_status=f'Applying {output_vrms:g} Vrms AC to NI-9264 AO0',
+            )
+            task_name = _start_iph_ac_output(
+                controller, module, device_idx, module_idx, output_vrms
+            )
+            _update_offset_calibration_state(
+                stage='settling_iph_reference',
+                outputs=[{'channel': 'AO0', 'value_vrms': output_vrms}],
+                output_status=(
+                    f'Applied {output_vrms:g} Vrms AC to NI-9264 AO0'
+                ),
+            )
+            _wait_for_offset_settle(reference_mv, 'mV nominal')
+            if not controller.is_output_active(task_name):
+                raise RuntimeError(
+                    f'The NI-9264 output stopped before IPH point {point_number} capture'
+                )
+            _update_offset_calibration_state(
+                stage='capturing_iph_point',
+                point_status=f'Reading IPH point {point_number}/5 from GET /api/live',
+                capture_status=f'Waiting for IPH {reference_mv:g} mV measured point',
+            )
+            _capture_group_point(
+                board,
+                config,
+                ['iph'],
+                'mv',
+                reference_mv,
+                'mV',
+                point_number,
+                reference_mv=reference_mv,
+                output_vrms=output_vrms,
+            )
+
+        _update_offset_calibration_state(
+            stage='applying_iph_calibration',
+            point_status='All five IPH nominal points captured; preparing calibration payload',
+            calibration_apply_status='Preparing IPH calibration for API apply',
+        )
+        _apply_calibration_group(board, ['iph'])
+        _update_offset_calibration_state(
+            point_status='All five IPH points captured and least-squares fit applied',
+            calibration_apply_status='IPH calibration applied and readback verified',
+        )
+
+
+def _run_current_loop_calibration_phase(
+    board: str,
+    config: dict,
+    di: int,
+    mi: int,
+    module,
+) -> None:
+    controller = get_ao_controller(di, mi, module)
+    resolved_channels = [controller._resolve_channel(ch) for ch in _OFFSET_AO_CHANNELS]
+    if any(channel is None for channel in resolved_channels):
+        raise RuntimeError('NI-9266 is missing one or more required AO channels')
+
+    _update_offset_calibration_state(
+        calibration_phase='current',
+        signals=list(OFFSET_CALIBRATION_CHANNELS),
+        stage='selecting_signals',
+        signal_status='ATS selected TC1, TC2, CC, and IMTR for direct API calibration',
+        board_api_status='Using GET /api/config and GET /api/live',
+        point_number=0,
+        current_reference_ma=None,
+        current_reference_mv=None,
+        current_output_vrms=None,
+        point_unit='mA',
+    )
+
+    with _ao_module_lock(di, mi):
+        _update_offset_calibration_state(
+            stage='applying_outputs',
+            output_status='Applying 12 mA DC simultaneously',
+        )
+        task_name = _start_offset_current_output(
+            controller, module, resolved_channels, di, mi, _OFFSET_OUTPUT_MA
+        )
+        _update_offset_calibration_state(
+            output_status='Applied 12 mA DC to AO0, AO1, AO2, and AO4',
+            stage='settling',
+        )
+        _wait_for_offset_settle(_OFFSET_OUTPUT_MA)
+        if not controller.is_output_active(task_name):
+            raise RuntimeError('The 12 mA output task stopped before offset capture')
+
+        _update_offset_calibration_state(
+            settling_status='Settled for 2 seconds',
+            settling_remaining_s=0.0,
+            stage='capturing_offsets',
+            capture_status='Reading live ADC values',
+        )
+        offsets = capture_offset_values(config, fetch_live(board, timeout=5.0))
+        _validate_offset_tolerance(offsets, _OFFSET_ADC_FULL_SCALE_V)
+        with _offset_calibration_state_lock:
+            drafts = _offset_calibration_state['calibration_drafts']
+            for offset in offsets:
+                drafts[offset['signal']] = new_draft(offset['offset_v'])
+            _offset_calibration_state['offsets'].extend(offsets)
+        _update_offset_calibration_state(
+            capture_status='Offsets captured from GET /api/live',
+            board_api_status='Current-loop offsets read from the MV BCM live API',
+        )
+
+        for point_number, reference_ma in enumerate(_OFFSET_REFERENCE_POINTS_MA, 1):
+            _update_offset_calibration_state(
+                stage='applying_reference',
+                point_number=point_number,
+                current_reference_ma=reference_ma,
+                point_status=f'Applying point {point_number}/5 at {reference_ma:g} mA',
+                output_status=f'Applying {reference_ma:g} mA DC simultaneously',
+            )
+            task_name = _start_offset_current_output(
+                controller, module, resolved_channels, di, mi, reference_ma
+            )
+            _update_offset_calibration_state(
+                stage='settling_reference',
+                outputs=[
+                    {'channel': channel, 'value_ma': reference_ma}
+                    for channel in _OFFSET_AO_CHANNELS
+                ],
+                output_status=(
+                    f'Applied {reference_ma:g} mA DC to AO0, AO1, AO2, and AO4'
+                ),
+            )
+            _wait_for_offset_settle(reference_ma)
+            if not controller.is_output_active(task_name):
+                raise RuntimeError(
+                    f'The {reference_ma:g} mA output task stopped before point capture'
+                )
+            _update_offset_calibration_state(
+                stage='capturing_point',
+                point_status=f'Reading point {point_number}/5 from GET /api/live',
+                capture_status=f'Reading the {reference_ma:g} mA measured point',
+            )
+            _capture_group_point(
+                board,
+                config,
+                list(OFFSET_CALIBRATION_CHANNELS),
+                'ma',
+                reference_ma,
+                'mA',
+                point_number,
+                reference_ma=reference_ma,
+            )
+
+        _update_offset_calibration_state(
+            stage='applying_calibration',
+            point_status='All five current-loop nominal points captured; preparing payload',
+            calibration_apply_status='Preparing current-loop calibration for API apply',
+        )
+        _apply_calibration_group(board, list(OFFSET_CALIBRATION_CHANNELS))
+        _update_offset_calibration_state(
+            point_status='Current-loop calibration applied; starting IPH calibration',
+            calibration_apply_status='Current-loop calibration applied and readback verified',
+        )
+
+
+def _offset_calibration_failure_message(exc: Exception) -> str:
+    message = str(exc)
+    if "put " in message.lower() and "/api/calibration" in message.lower():
+        return (
+            'MV BCM calibration save was not confirmed. Check the board state '
+            'before retrying; technical details are recorded in the ATS server log.'
+        )
+    return message
+
+
+def _run_offset_calibration(board: str, di: int, mi: int, run_id: str = '') -> None:
+    if not run_id:
+        with _offset_calibration_state_lock:
+            run_id = _offset_calibration_state['run_id']
+    try:
+        _update_offset_calibration_state(
+            stage='selecting_signals',
+            signal_status='Checking calibration state and board channel mappings',
+        )
+        config = fetch_config(board, timeout=5.0)
+        calibration = fetch_calibration(board, timeout=5.0)
+        plan = plan_automatic_calibration(calibration)
+        validate_iph_config(config)
+        if plan == 'current_then_iph':
+            validate_offset_config(config)
+
+        device, module, error = get_controller(di, mi)
+        if error:
+            raise RuntimeError(error)
+        if '9266' not in (module.product_type or '').upper():
+            raise RuntimeError('Offset calibration requires an NI-9266 module')
+        iph_di, iph_mi, iph_device, iph_module = _find_iph_output_module(di)
+        if iph_device.name != device.name:
+            raise RuntimeError('The NI-9264 IPH output must be in the selected cDAQ chassis')
+        _update_offset_calibration_state(iph_module_idx=iph_mi)
+
+        if plan == 'current_then_iph':
+            _run_current_loop_calibration_phase(board, config, di, mi, module)
+        else:
+            _update_offset_calibration_state(
+                calibration_phase='iph',
+                signals=['iph'],
+                signal_status='TC1, TC2, CC, and IMTR are already applied; continuing with IPH',
+                point_number=0,
+                current_reference_ma=None,
+                current_reference_mv=None,
+                current_output_vrms=None,
+                point_unit='mV',
+            )
+
+        _run_iph_calibration_phase(
+            board, config, iph_di, iph_mi, iph_device, iph_module
+        )
+        _update_offset_calibration_state(
+            stage='complete',
+            signal_status='TC1, TC2, CC, IMTR, and IPH calibration applied',
+            point_status='Current-loop and all five IPH points captured',
+            calibration_apply_status='Current-loop and IPH applied; GET readback verified',
+            board_api_status='All calibration writes verified through GET /api/calibration',
+        )
+        add_log(
+            f"MV BCM automatic calibration applied for TC1, TC2, CC, IMTR, and IPH "
+            f"on {device.name}"
+        )
+    except Exception as exc:
+        log.exception(
+            "MV BCM automatic calibration failed device_idx=%s module_idx=%s",
+            di,
+            mi,
+        )
+        failure_message = _offset_calibration_failure_message(exc)
+        with _offset_calibration_state_lock:
+            stage = _offset_calibration_state['stage']
+            if stage == 'selecting_signals':
+                _offset_calibration_state['signal_status'] = f'Failed: {failure_message}'
+            elif stage in (
+                'validating_daq',
+                'applying_outputs',
+                'applying_reference',
+                'applying_iph_offset',
+                'applying_iph_reference',
+            ):
+                _offset_calibration_state['output_status'] = f'Failed: {failure_message}'
+            elif stage in (
+                'settling',
+                'settling_reference',
+                'settling_iph_offset',
+                'settling_iph_reference',
+            ):
+                _offset_calibration_state['settling_status'] = f'Failed: {failure_message}'
+            elif stage in ('capturing_point', 'capturing_iph_point'):
+                _offset_calibration_state['point_status'] = f'Failed: {failure_message}'
+                _offset_calibration_state['capture_status'] = f'Failed: {failure_message}'
+            elif stage in ('applying_calibration', 'applying_iph_calibration'):
+                _offset_calibration_state['calibration_apply_status'] = (
+                    f'Failed: {failure_message}'
+                )
+                _offset_calibration_state['capture_status'] = (
+                    'All five measured points captured from GET /api/live'
+                )
+                _offset_calibration_state['point_status'] = (
+                    'All five nominal points captured; calibration readback failed'
+                )
+            else:
+                _offset_calibration_state['capture_status'] = f'Failed: {failure_message}'
+            _offset_calibration_state['board_api_status'] = f'Failed: {failure_message}'
+            _offset_calibration_state.update({
+                'stage': 'failed',
+                'error': failure_message,
+            })
+        add_log(f"MV BCM offset calibration failed: {failure_message}", 'ERROR')
+    finally:
+        with _offset_calibration_state_lock:
+            _offset_calibration_state.update({
+                'running': False,
+                'done': True,
+            })
+
+
+@app.route('/api/mvbcm/offset-calibration/status')
+def api_mvbcm_offset_calibration_status():
+    with _offset_calibration_state_lock:
+        return jsonify(dict(_offset_calibration_state))
+
+
+def _normalize_browser_point_measurements(values) -> list[dict[str, float | int | str]]:
+    if not isinstance(values, list) or len(values) != len(OFFSET_CALIBRATION_CHANNELS):
+        raise ValueError('A point must include measurements for all four selected signals')
+
+    by_signal = {}
+    for entry in values:
+        if not isinstance(entry, dict):
+            raise ValueError('Point measurement entries must be objects')
+        signal = str(entry.get('signal') or '').lower()
+        if signal not in OFFSET_CALIBRATION_CHANNELS or signal in by_signal:
+            raise ValueError('Point measurements contain an unknown or duplicate signal')
+        try:
+            channel_id = int(entry.get('channel_id'))
+            measured_v = float(entry.get('measured_v'))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'Point measurement is invalid for {signal or "unknown signal"}') from exc
+        if channel_id != OFFSET_CALIBRATION_CHANNELS[signal] or not math.isfinite(measured_v):
+            raise ValueError(f'Point measurement mapping or value is invalid for {signal}')
+        by_signal[signal] = {
+            'signal': signal,
+            'channel_id': channel_id,
+            'measured_v': measured_v,
+        }
+
+    return [by_signal[signal] for signal in OFFSET_CALIBRATION_CHANNELS]
+
+
+def _normalize_browser_iph_measurement(values) -> list[dict[str, float | int | str]]:
+    if not isinstance(values, list) or len(values) != 1:
+        raise ValueError('An IPH point must include exactly one signal measurement')
+    entry = values[0]
+    if not isinstance(entry, dict):
+        raise ValueError('IPH point measurement must be an object')
+    signal = str(entry.get('signal') or '').lower()
+    try:
+        channel_id = int(entry.get('channel_id'))
+        measured_v = float(entry.get('measured_v'))
+    except (TypeError, ValueError) as exc:
+        raise ValueError('IPH point measurement is invalid') from exc
+    if (
+        signal != 'iph'
+        or channel_id != IPH_CALIBRATION_CHANNELS['iph']
+        or not math.isfinite(measured_v)
+    ):
+        raise ValueError('IPH point mapping or measured value is invalid')
+    return [{'signal': signal, 'channel_id': channel_id, 'measured_v': measured_v}]
+
+
+@app.route('/api/mvbcm/offset-calibration/browser-event', methods=['POST'])
+def api_mvbcm_offset_calibration_browser_event():
+    data, err = _parse_json()
+    if err:
+        return err
+    if not isinstance(data, dict):
+        return jsonify({'error': 'JSON body must be an object'}), 400
+    run_id = data.get('run_id')
+    event = data.get('event')
+    if not isinstance(run_id, str) or not run_id:
+        return jsonify({'error': 'run_id is required'}), 400
+    if event not in (
+        'signals_selected',
+        'selection_failed',
+        'capture_applied',
+        'capture_failed',
+        'point_captured',
+        'point_failed',
+        'calibration_applied',
+        'calibration_failed',
+    ):
+        return jsonify({'error': 'Unsupported browser event'}), 400
+
+    detail = str(data.get('detail') or '').strip()[:300]
+    normalized_measurements = None
+    reference_ma = None
+    reference_mv = None
+    output_vrms = None
+    point_number = None
+    if event == 'point_captured':
+        point_number = data.get('point_number')
+        if isinstance(point_number, bool) or not isinstance(point_number, int):
+            return jsonify({'error': 'point_number is invalid'}), 400
+        try:
+            if 'reference_mv' in data:
+                reference_mv = float(data.get('reference_mv'))
+                output_vrms = float(data.get('output_vrms'))
+                normalized_measurements = _normalize_browser_iph_measurement(
+                    data.get('measurements')
+                )
+                if not math.isfinite(reference_mv) or not math.isfinite(output_vrms):
+                    raise ValueError('IPH reference or AO0 output is not finite')
+            else:
+                reference_ma = float(data.get('reference_ma'))
+                normalized_measurements = _normalize_browser_point_measurements(
+                    data.get('measurements')
+                )
+                if not math.isfinite(reference_ma):
+                    raise ValueError('reference_ma is not finite')
+        except (TypeError, ValueError) as exc:
+            return jsonify({'error': str(exc)}), 400
+
+    with _offset_calibration_state_changed:
+        state = _offset_calibration_state
+        if state['run_id'] != run_id or not state['running']:
+            return jsonify({'error': 'No active offset calibration matches this run_id'}), 409
+
+        if event in ('signals_selected', 'selection_failed'):
+            if state['browser_selection_status'] == 'selected' and event == 'signals_selected':
+                return jsonify({'received': True, 'run_id': run_id})
+            selection_stages = ('awaiting_browser_selection', 'awaiting_iph_selection')
+            if state['stage'] not in selection_stages:
+                return jsonify({'error': 'ATS is not waiting for browser signal selection'}), 409
+            if event == 'signals_selected':
+                expected_signals = (
+                    ['iph']
+                    if state['calibration_phase'] == 'iph'
+                    else list(OFFSET_CALIBRATION_CHANNELS)
+                )
+                reported_signals = data.get('signals')
+                if (
+                    data.get('bridge_protocol') != _OFFSET_BROWSER_PROTOCOL
+                    or not isinstance(reported_signals, list)
+                    or sorted(str(signal).lower() for signal in reported_signals)
+                    != sorted(expected_signals)
+                ):
+                    state['browser_selection_status'] = 'failed'
+                    state['browser_page_error'] = (
+                        'ATS browser extension is outdated or selected the wrong signals. '
+                        'Reload the extension, then refresh the MV BCM calibration page.'
+                    )
+                    state['browser_page_status'] = f"Failed: {state['browser_page_error']}"
+                    _offset_calibration_state_changed.notify_all()
+                    return jsonify({'error': state['browser_page_error']}), 409
+                state['browser_selection_status'] = 'selected'
+                state['browser_page_status'] = (
+                    'IPH selected on the MV BCM page'
+                    if state['calibration_phase'] == 'iph'
+                    else 'TC1, TC2, CC, and IMTR selected on the MV BCM page'
+                )
+            else:
+                state['browser_selection_status'] = 'failed'
+                state['browser_page_error'] = detail or 'Signal selection failed on the MV BCM page'
+                state['browser_page_status'] = f"Failed: {state['browser_page_error']}"
+        elif event in ('capture_applied', 'capture_failed'):
+            if state['browser_capture_status'] == 'captured' and event == 'capture_applied':
+                return jsonify({'received': True, 'run_id': run_id})
+            capture_stages = ('updating_calibration_page', 'updating_iph_offset_page')
+            if state['stage'] not in capture_stages:
+                return jsonify({'error': 'ATS is not waiting for browser offset capture'}), 409
+            if event == 'capture_applied':
+                state['browser_capture_status'] = 'captured'
+                state['browser_page_status'] = (
+                    'IPH zero offset captured and visible on the MV BCM page'
+                    if state['calibration_phase'] == 'iph'
+                    else 'Offsets captured and visible on the MV BCM page'
+                )
+            else:
+                state['browser_capture_status'] = 'failed'
+                state['browser_page_error'] = detail or 'Offset capture failed on the MV BCM page'
+                state['browser_page_status'] = f"Failed: {state['browser_page_error']}"
+        elif event in ('point_captured', 'point_failed'):
+            if (
+                state['browser_point_status'] == 'captured'
+                and event == 'point_captured'
+                and data.get('point_number') == state['point_number']
+            ):
+                return jsonify({'received': True, 'run_id': run_id})
+            iph_phase = state['calibration_phase'] == 'iph'
+            expected_stage = 'capturing_iph_point' if iph_phase else 'capturing_point'
+            if state['stage'] != expected_stage:
+                return jsonify({'error': 'ATS is not waiting for a measured point'}), 409
+            if event == 'point_captured':
+                if iph_phase:
+                    expected_point = (
+                        _IPH_REFERENCE_POINTS[point_number - 1]
+                        if 1 <= point_number <= len(_IPH_REFERENCE_POINTS)
+                        else None
+                    )
+                    if (
+                        expected_point is None
+                        or point_number != state['point_number']
+                        or not math.isclose(
+                            reference_mv, expected_point['reference_mv'], abs_tol=0.001
+                        )
+                        or not math.isclose(
+                            output_vrms, expected_point['output_vrms'], abs_tol=0.00001
+                        )
+                    ):
+                        return jsonify({'error': 'Reported IPH point does not match the active reference'}), 409
+                    expected_v = expected_point['expected_vadc']
+                    tolerance_base = (
+                        _IPH_ADC_FULL_SCALE_V
+                        if abs(expected_v) < 1e-6
+                        else abs(expected_v)
+                    )
+                    if abs(normalized_measurements[0]['measured_v'] - expected_v) > tolerance_base * 0.05:
+                        return jsonify({
+                            'error': (
+                                f'{reference_mv:g} mV IPH measurement is outside the MV BCM '
+                                'page tolerance'
+                            )
+                        }), 400
+                else:
+                    expected_reference = state['current_reference_ma']
+                    if (
+                        reference_ma is None
+                        or point_number != state['point_number']
+                        or not math.isclose(reference_ma, expected_reference, abs_tol=0.001)
+                    ):
+                        return jsonify({'error': 'Reported point does not match the active reference'}), 409
+                    expected_v = (
+                        (expected_reference - 12.0) * (_OFFSET_ADC_FULL_SCALE_V / 8.0)
+                    )
+                    tolerance_base = (
+                        _OFFSET_ADC_FULL_SCALE_V
+                        if abs(expected_v) < 1e-6
+                        else abs(expected_v)
+                    )
+                    if any(
+                        abs(measurement['measured_v'] - expected_v) > tolerance_base * 0.05
+                        for measurement in normalized_measurements
+                    ):
+                        return jsonify({
+                            'error': (
+                                f'{expected_reference:g} mA measurement is outside the MV BCM '
+                                'page tolerance'
+                            )
+                        }), 400
+                state['browser_point_status'] = 'captured'
+                state['point_status'] = (
+                    f"Captured IPH point {point_number}/5 at {reference_mv:g} mV"
+                    if iph_phase
+                    else f"Captured point {point_number}/5 at {reference_ma:g} mA"
+                )
+                point_record = {
+                    'point_number': point_number,
+                    'measurements': normalized_measurements,
+                }
+                if iph_phase:
+                    point_record.update({
+                        'reference_mv': reference_mv,
+                        'output_vrms': output_vrms,
+                    })
+                else:
+                    point_record['reference_ma'] = reference_ma
+                state['point_measurements'].append(point_record)
+                state['browser_page_status'] = (
+                    f"IPH {reference_mv:g} mV point captured on the MV BCM page"
+                    if iph_phase
+                    else f"{reference_ma:g} mA point captured on the MV BCM page"
+                )
+            else:
+                state['browser_point_status'] = 'failed'
+                state['browser_page_error'] = detail or 'Point capture failed on the MV BCM page'
+                state['point_status'] = f"Failed: {state['browser_page_error']}"
+                state['browser_page_status'] = f"Failed: {state['browser_page_error']}"
+        else:
+            if state['browser_apply_status'] == 'applied' and event == 'calibration_applied':
+                return jsonify({'received': True, 'run_id': run_id})
+            apply_stages = ('applying_calibration', 'applying_iph_calibration')
+            if state['stage'] not in apply_stages:
+                return jsonify({'error': 'ATS is not waiting for calibration apply'}), 409
+            if event == 'calibration_applied':
+                state['browser_apply_status'] = 'applied'
+                state['calibration_apply_status'] = (
+                    'IPH calibration applied to the MV BCM board'
+                    if state['calibration_phase'] == 'iph'
+                    else 'Current-loop calibration applied to the MV BCM board'
+                )
+                state['browser_page_status'] = (
+                    'IPH calibration applied on the MV BCM page'
+                    if state['calibration_phase'] == 'iph'
+                    else 'Current-loop calibration applied on the MV BCM page'
+                )
+            else:
+                state['browser_apply_status'] = 'failed'
+                state['browser_page_error'] = detail or 'Calibration apply failed on the MV BCM page'
+                state['calibration_apply_status'] = f"Failed: {state['browser_page_error']}"
+                state['browser_page_status'] = f"Failed: {state['browser_page_error']}"
+        _offset_calibration_state_changed.notify_all()
+
+    return jsonify({'received': True, 'run_id': run_id})
+
+
+@app.route('/api/mvbcm/offset-calibration', methods=['POST'])
+def api_mvbcm_offset_calibration():
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        di, mi, err = _require_indices(data)
+        if err:
+            return err
+        try:
+            board = _board_url(data.get('board', ''))
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+
+        device, module, error = get_controller(di, mi)
+        if error:
+            return jsonify({'error': error}), 400
+        if '9266' not in (module.product_type or '').upper():
+            return jsonify({'error': 'Offset calibration requires an NI-9266 module'}), 400
+        controller = get_ao_controller(di, mi, module)
+        if any(controller._resolve_channel(ch) is None for ch in _OFFSET_AO_CHANNELS):
+            return jsonify({'error': 'NI-9266 is missing one or more required AO channels'}), 400
+        try:
+            iph_di, iph_mi, _, _ = _find_iph_output_module(di)
+        except RuntimeError as exc:
+            return jsonify({'error': str(exc)}), 400
+
+        with _mvbcm_lock:
+            if (
+                _mvbcm_state['running']
+                and (
+                    (
+                        _mvbcm_state['device_idx'] == di
+                        and _mvbcm_state['module_idx'] == mi
+                    )
+                    or (
+                        _mvbcm_state['device_idx'] == iph_di
+                        and _mvbcm_state['module_idx'] == iph_mi
+                    )
+                )
+            ):
+                return jsonify({
+                    'error': 'An MV BCM run is already using an analog-output module required for calibration',
+                }), 409
+        run_id = uuid.uuid4().hex
+        with _offset_calibration_state_lock:
+            if _offset_calibration_state['running']:
+                return jsonify({'error': 'Offset calibration is already running'}), 409
+            _offset_calibration_state.update({
+                'run_id': run_id,
+                'running': True,
+                'done': False,
+                'stage': 'selecting_signals',
+                'calibration_phase': 'current',
+                'signals': list(OFFSET_CALIBRATION_CHANNELS),
+                'signal_status': 'Checking board configuration',
+                'board_api_status': 'Connecting to MV BCM APIs',
+                'browser_page_status': 'Not used by direct API calibration',
+                'browser_selection_status': 'waiting',
+                'browser_capture_status': 'waiting',
+                'browser_point_status': 'waiting',
+                'browser_apply_status': 'waiting',
+                'browser_page_error': '',
+                'outputs': [
+                    {'channel': channel, 'value_ma': _OFFSET_OUTPUT_MA}
+                    for channel in _OFFSET_AO_CHANNELS
+                ],
+                'output_status': 'Waiting',
+                'settling_status': 'Waiting',
+                'settling_remaining_s': _OFFSET_SETTLE_S,
+                'capture_status': 'Waiting',
+                'offsets': [],
+                'point_number': 0,
+                'current_reference_ma': None,
+                'current_reference_mv': None,
+                'current_output_vrms': None,
+                'point_unit': 'mA',
+                'point_status': 'Waiting',
+                'point_measurements': [],
+                'calibration_drafts': {},
+                'calibration_apply_status': 'Waiting',
+                'iph_module_idx': None,
+                'error': '',
+                'board': board,
+                'device_idx': di,
+                'module_idx': mi,
+                'device': device.name,
+            })
+
+        worker = threading.Thread(
+            target=_run_offset_calibration,
+            args=(board, di, mi, run_id),
+            name='mvbcm-offset-calibration',
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except Exception as exc:
+            with _offset_calibration_state_lock:
+                _offset_calibration_state.update({
+                    'running': False,
+                    'done': True,
+                    'stage': 'failed',
+                    'error': str(exc),
+                })
+                _offset_calibration_state_changed.notify_all()
+            raise
+        add_log(f"MV BCM offset calibration started on {device.name}/{module.name} -> {board}")
+        return jsonify({
+            'started': True,
+            'board': board,
+            'device': device.name,
+            'run_id': run_id,
+        })
+    except Exception as exc:
+        return _api_error('MV BCM offset calibration', exc, di=di, mi=mi)
 
 
 @app.route('/api/mvbcm/stop', methods=['POST'])

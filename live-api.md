@@ -19,6 +19,48 @@ Config is **not** this document — use `GET/PUT /api/config` (`/mnt/config.json
 Factory cal coeffs are separate: `GET/PUT /api/calibration` (`/mnt/calibration.json`);
 recorder applies them when computing live `rms_eng`. Live only embeds a short `rms.channels[]` summary.
 
+## Group calibration offset capture
+
+ATS reads `GET /api/config`, `GET /api/calibration`, and `GET /api/live` directly from
+the board. It reads ADC values using the configured channel ID minus one, matching
+`calibration.js`. No calibration-page browser session or extension is used.
+
+The ATS workflow first applies 12 mA for the TC1/TC2/CC/IMTR offset, followed by
+4, 8, 12, 16, and 20 mA on NI-9266 AO0/AO1/AO2/AO4. It then selects IPH and uses
+NI-9264 AO0: apply 0 Vrms for its offset, then capture the 0 mV nominal point at
+0 Vrms and the 83.25/166.5/249.75/333 mV nominals at 0.91575/1.8315/2.74725/3.663
+Vrms respectively using the ATS sine-output default of 50 Hz. Each offset and nominal
+output settles for two seconds before capture. ATS applies the supplied
+`calibration.js` validation and least-squares fit: each point is `{ref, meas_v}`,
+the fit input is `meas_v - offset_v`, and the output is one gain/intercept pair per
+signal. It merges the selected group into the existing complete calibration document,
+increments the version, and sends that document through `PUT /api/calibration`.
+After each write, ATS requires an `{ "ok": true }` response and reads
+`GET /api/calibration` before continuing. It verifies the version, offsets,
+flags, points, and preserved signal entries. For signals just written, it accepts
+finite board-reported gain/intercept values for valid fitted entries because the
+firmware may recalculate them; it does not require those coefficients to exactly
+match the ATS fit. It also validates the board-generated `applied_at` timestamp
+without requiring it to equal the timestamp from the pre-write document.
+ATS sends the JSON byte length explicitly. If a PUT connection drops or the board
+returns HTTP 411, ATS checks the saved document and retries the identical PUT up
+to three times, with increasing delays, only when the saved document does not
+match. It reports failure if the saved-state readback cannot confirm the requested
+calibration. ATS serializes its board API requests so concurrent ATS workers cannot
+overlap HTTP calls to the device.
+
+If TC1/TC2/CC/IMTR are already applied, ATS skips that group and continues with IPH.
+It rejects a partially calibrated current-loop group or an already-calibrated IPH
+signal rather than applying outputs to an invalid selection.
+
+The calibration page's signal selection, offset capture, measured-point capture, and
+fit are browser-local JavaScript actions; the board APIs do not expose a draft workflow.
+ATS now mirrors the supplied `calibration.js` behavior and applies the final result via
+the existing API. The MV BCM page may need a refresh to display the applied document.
+After the full sequence, NI-9266 AO0/AO1/AO2/AO4 remain at 20 mA and NI-9264 AO0
+remains at 3.663 Vrms. The outputs also retain the last applied reference on failure;
+return them to a safe state using the established ATS procedure before retrying.
+
 ## Channel indexing (critical)
 
 | Array | Length | Index |
