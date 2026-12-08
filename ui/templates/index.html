@@ -140,6 +140,39 @@
         .dio-status.true-val { color: #69f0ae; }
         .dio-status.false-val { color: #ef9a9a; }
 
+        .trip-wave-panel {
+            background: #16213e; border: 1px solid #0f3460; border-radius: 8px;
+            padding: 12px 14px; margin-bottom: 12px;
+        }
+        .trip-wave-channels {
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 8px; margin: 8px 0;
+        }
+        .trip-wave-channels label {
+            display: flex; flex-direction: column; gap: 4px;
+            font-size: 11px; color: #aaa;
+        }
+        .trip-wave-channels select { width: 100%; }
+        .trip-wave-meta {
+            font-family: 'Courier New', monospace; font-size: 12px; color: #ff8a80;
+            display: flex; gap: 14px; flex-wrap: wrap; margin: 8px 0;
+        }
+        .trip-wave-warn { color: #ffd54f; font-size: 12px; margin-bottom: 6px; }
+        .trip-wave-plot {
+            background: #0d1b2a; border-radius: 6px; overflow: hidden;
+        }
+        .trip-wave-plot svg { width: 100%; height: 280px; display: block; }
+
+        .mvbcm-panel {
+            background: #16213e; border: 1px solid #0f3460; border-radius: 8px;
+            padding: 12px 14px; margin-bottom: 12px;
+        }
+        .mvbcm-log {
+            background: #0d1b2a; border-radius: 6px; padding: 8px 10px;
+            margin-top: 8px; max-height: 220px; overflow-y: auto;
+            font-family: 'Courier New', monospace; font-size: 12px; line-height: 1.45;
+        }
+
         .log-container {
             background: #0d1b2a; border-radius: 6px; padding: 12px;
             height: 300px; overflow-y: auto; font-family: 'Courier New', monospace;
@@ -481,7 +514,7 @@
             if (modPanel) modPanel.classList.add('active');
         }
 
-        async function apiCall(endpoint, method='GET', body=null, timeoutMs=8000) {
+        async function apiCall(endpoint, method='GET', body=null, timeoutMs=8000, quiet=false) {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
@@ -499,7 +532,7 @@
                 return data;
             } catch (e) {
                 const msg = e.name === 'AbortError' ? 'Request timed out' : e.message;
-                showToast(msg, 'error');
+                if (!quiet) showToast(msg, 'error');
                 return null;
             } finally {
                 clearTimeout(timer);
@@ -710,9 +743,16 @@
 
         function renderNidaqByPort(di, mi, mod, deviceName, device) {
             const { byPort, portNums } = filteredChannelsByPort(mod, deviceName);
-            let html = renderDigitalModuleToolbar(di, mi, mod, portNums, device);
+            const waveOptions = wetDiChannelOptions(mod, deviceName);
+            const lineOptions = waveOptions.length ? waveOptions : (mod.do_channels || []).map(ch => ({
+                label: shortDigitalName(ch),
+                channel: ch,
+            }));
+            let html = renderTripWaveformPanel(di, mi, lineOptions);
+            html += renderDigitalModuleToolbar(di, mi, mod, portNums, device);
             if (!portNums.length) {
-                return '<p style="color:#888;padding:12px;">No lines selected. Use <strong>Select Ports</strong> tab.</p>';
+                html += '<p style="color:#888;padding:12px;">No lines selected. Use <strong>Select Ports</strong> tab.</p>';
+                return html;
             }
             for (const pn of portNums) {
                 html += `<div class="port-section-title">Port ${pn}</div>`;
@@ -748,6 +788,393 @@
                 }
             }
             return [...channels];
+        }
+
+        function escAttr(s) {
+            return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+        }
+
+        function diLineOptions(mod) {
+            return (mod?.di_channels || []).map(ch => ({
+                label: shortDigitalName(ch),
+                channel: ch,
+            }));
+        }
+
+        const TRIP_LINE_MAP = {
+            trip_coil: 'P2.1',
+            backup_trip_coil: 'P5.1',  // Ch2 DI_14 — pulses with trip
+            switch_52a: 'P5.0',
+            switch_52b: 'P4.7',  // Ch6 DI_18
+            close_coil: 'P2.0',
+        };
+
+        function wetDiChannelOptions(mod, deviceName) {
+            const doCh = digitalChannelsForModule(mod);
+            const rows = (DAQ_USB_CONFIG.DI_WET || []).flatMap(g => g.rows || []);
+            return rows.map(row => ({
+                label: `Ch${row.ch} ${row.net} ${row.niLine}`,
+                channel: resolveNiChannel(deviceName, doCh, row.niLine),
+                niLine: row.niLine,
+            })).filter(opt => opt.channel);
+        }
+
+        function renderTripWaveformPanel(di, mi, options) {
+            const roles = [
+                ['trip_coil', 'Trip coil — 10 ms pulse on trip, low on close'],
+                ['backup_trip_coil', 'Backup trip — same 10 ms pulse with trip'],
+                ['switch_52a', '52A — falls on trip, rises 100 ms into close'],
+                ['switch_52b', '52B — rises 100 ms into trip, falls on close'],
+                ['close_coil', 'Close coil — low on trip, 10 ms pulse on close'],
+            ];
+            const selects = roles.map(([key, label], roleIdx) => {
+                const want = (TRIP_LINE_MAP[key] || '').toUpperCase();
+                const mapped = options.findIndex(opt =>
+                    String(opt.niLine || '').toUpperCase() === want
+                    || String(opt.label || '').toUpperCase().endsWith(want)
+                );
+                const pick = mapped >= 0
+                    ? mapped
+                    : Math.min(roleIdx, Math.max(options.length - 1, 0));
+                const opts = options.map((opt, oi) =>
+                    `<option value="${escAttr(opt.channel)}" ${oi === pick ? 'selected' : ''}>${escAttr(opt.label)}</option>`
+                ).join('');
+                return `<label>${label}<select id="trip_sel_${di}_${mi}_${key}">${opts}</select></label>`;
+            }).join('');
+            const plotBlock = (op, title) => `
+                <div style="margin-top:10px;color:#00d4ff;font-size:12px;">${title}</div>
+                <div class="trip-wave-warn" id="${op}_warn_${di}_${mi}"></div>
+                <div class="trip-wave-meta" id="${op}_meta_${di}_${mi}"></div>
+                <div class="trip-wave-plot" id="${op}_plot_${di}_${mi}"></div>`;
+            const savedLoopS = localStorage.getItem('op_loop_interval_s') || '30';
+            const debounceTripChecked = localStorage.getItem('op_debounce_trip') === '1' ? 'checked' : '';
+            const debounceCloseChecked = localStorage.getItem('op_debounce_close') === '1' ? 'checked' : '';
+            return `
+            <div class="trip-wave-panel" id="trip_panel_${di}_${mi}">
+                <div class="dio-module-toolbar">
+                    <span style="color:#00d4ff;font-size:13px;">Trip / close · wet digital outputs</span>
+                    <label style="font-size:12px;color:#aaa;display:inline-flex;align-items:center;gap:4px;">
+                        <input type="checkbox" id="op_debounce_trip_${di}_${mi}" ${debounceTripChecked}
+                            onchange="onOpDebounceChange(${di},${mi})">
+                        Debounce trip
+                    </label>
+                    <label style="font-size:12px;color:#aaa;display:inline-flex;align-items:center;gap:4px;">
+                        <input type="checkbox" id="op_debounce_close_${di}_${mi}" ${debounceCloseChecked}
+                            onchange="onOpDebounceChange(${di},${mi})">
+                        Debounce close
+                    </label>
+                    <button class="btn-warning btn-sm" id="op_apply_trip_${di}_${mi}" onclick="applyDiWaveform(${di},${mi},'trip')">Apply trip</button>
+                    <button class="btn-warning btn-sm" id="op_apply_close_${di}_${mi}" onclick="applyDiWaveform(${di},${mi},'close')">Apply close</button>
+                    <label style="font-size:12px;color:#aaa;display:inline-flex;align-items:center;gap:4px;">
+                        Loop gap (s)
+                        <input type="number" id="op_loop_interval_${di}_${mi}" value="${escAttr(savedLoopS)}"
+                            min="0" step="1" style="width:64px;"
+                            onchange="onOpLoopIntervalChange(${di},${mi})"
+                            oninput="onOpLoopIntervalChange(${di},${mi})">
+                    </label>
+                    <button class="btn-primary btn-sm" id="op_start_${di}_${mi}" onclick="startOperationLoop(${di},${mi})">Start loop · ${escAttr(savedLoopS)} s</button>
+                    <button class="btn-danger btn-sm" id="op_stop_${di}_${mi}" onclick="stopOperationLoop(${di},${mi})" disabled>Stop</button>
+                </div>
+                <p style="color:#888;font-size:12px;margin:6px 0;">
+                    Trip: 10 ms trip + backup-trip pulse together, 52A falls with it, 52B rises 100 ms later, close coil stays low.
+                    Close: 10 ms close pulse, 52B falls with it, 52A rises 100 ms later, trip/backup coils stay low.
+                    Apply trip writes the lines once. Apply close writes the close pattern once.
+                    Debounce trip/close: after 200 ms settle, 1 ms high/low twice on the coil(s), then the 10 ms pulse.
+                    Start loop repeats trip, gap, close, gap (gap is configurable). The status line says APPLIED only after the writes succeed.
+                    Ports must be Output in NI MAX.
+                </p>
+                <div class="trip-wave-channels">${selects}</div>
+                <div class="trip-wave-meta" id="op_loop_status_${di}_${mi}"></div>
+                ${plotBlock('trip', 'TRIP')}
+                ${plotBlock('close', 'CLOSE')}
+            </div>`;
+        }
+
+        function readTripChannels(di, mi) {
+            const keys = ['trip_coil', 'backup_trip_coil', 'switch_52a', 'switch_52b', 'close_coil'];
+            const channels = {};
+            for (const key of keys) {
+                const el = document.getElementById(`trip_sel_${di}_${mi}_${key}`);
+                channels[key] = el ? el.value : '';
+            }
+            return channels;
+        }
+
+        function fmtMs(v) {
+            return (v === null || v === undefined || Number.isNaN(Number(v))) ? '—' : `${Number(v).toFixed(1)} ms`;
+        }
+
+        function drawDiWaveform(di, mi, data) {
+            const operation = data?.operation === 'close' ? 'close' : 'trip';
+            const plot = document.getElementById(`${operation}_plot_${di}_${mi}`);
+            const meta = document.getElementById(`${operation}_meta_${di}_${mi}`);
+            const warn = document.getElementById(`${operation}_warn_${di}_${mi}`);
+            if (!plot || !data?.channels?.length || !data.t_ms?.length) return;
+            const t = data.t_ms;
+            const timing = data.timing || {};
+            const spec = data.spec || {};
+            const display = data.display || {};
+            if (meta) {
+                meta.innerHTML = [
+                    `PULSE ${fmtMs(timing.pulse_ms)}`,
+                    `${display.fall_caption || 'FALL'} ${fmtMs(timing.contact_fall_ms)}`,
+                    `${display.travel_label || 'TRAVEL'} ${fmtMs(timing.travel_ms)}`,
+                    `OPERATION ${fmtMs(timing.operation_time_ms)}`,
+                    `PRE ${fmtMs(spec.pre_trigger_ms)}`,
+                    `POST ${fmtMs(spec.post_trigger_ms)}`,
+                    timing.idle_stayed_low ? (display.idle_ok || 'IDLE LOW') : (display.idle_bad || 'IDLE WENT HIGH'),
+                    data.sample_rate_hz ? `${Number(data.sample_rate_hz).toFixed(0)} Hz` : '',
+                ].filter(Boolean).map(s => `<span>${s}</span>`).join('');
+            }
+            if (warn) warn.textContent = (data.warnings || []).join(' ');
+
+            const channels = data.channels;
+            const t0 = t[0];
+            const t1 = t[t.length - 1];
+            const span = Math.max(t1 - t0, 1);
+            const W = 1000;
+            const laneH = 52;
+            const padL = 118;
+            const padR = 16;
+            const padT = 18;
+            const padB = 32;
+            const H = padT + channels.length * laneH + padB;
+            const xOf = (ms) => padL + ((ms - t0) / span) * (W - padL - padR);
+            let svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">`;
+            svg += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#333" />`;
+
+            const marks = [
+                [timing.pulse_rise_ms, display.pulse_mark || ''],
+                [timing.pulse_fall_ms, ''],
+                [timing.contact_rise_ms, display.rise_mark || ''],
+            ];
+            for (const [ms, label] of marks) {
+                if (ms === null || ms === undefined) continue;
+                const x = xOf(ms).toFixed(1);
+                svg += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${H - padB}" stroke="#e53935" stroke-dasharray="3 3" stroke-width="1"/>`;
+                if (label) {
+                    svg += `<text x="${x}" y="12" fill="#e53935" font-size="10" text-anchor="middle">${label}</text>`;
+                }
+            }
+
+            channels.forEach((ch, i) => {
+                const top = padT + i * laneH;
+                const yHigh = top + 12;
+                const yLow = top + laneH - 14;
+                svg += `<text x="6" y="${top + 24}" fill="#9aa" font-size="11">${escAttr(ch.label)}</text>`;
+                svg += `<line x1="${padL}" y1="${yLow}" x2="${W - padR}" y2="${yLow}" stroke="#243044"/>`;
+                const samples = ch.samples || [];
+                if (!samples.length) return;
+                const yOf = (bit) => bit ? yHigh : yLow;
+                let d = `M ${xOf(t[0]).toFixed(1)} ${yOf(samples[0])}`;
+                for (let s = 1; s < samples.length; s++) {
+                    d += ` H ${xOf(t[s]).toFixed(1)} V ${yOf(samples[s])}`;
+                }
+                d += ` H ${xOf(t1).toFixed(1)}`;
+                svg += `<path d="${d}" fill="none" stroke="#f5f5f5" stroke-width="2"/>`;
+            });
+
+            const travel0 = timing.contact_fall_ms;
+            const travel1 = timing.contact_rise_ms;
+            if (travel0 != null && travel1 != null) {
+                const y = H - 14;
+                const x0 = xOf(travel0).toFixed(1);
+                const x1 = xOf(travel1).toFixed(1);
+                svg += `<line x1="${x0}" y1="${y}" x2="${x1}" y2="${y}" stroke="#e53935" stroke-width="1.5"/>`;
+                svg += `<text x="${((+x0) + (+x1)) / 2}" y="${y - 4}" fill="#e53935" font-size="10" text-anchor="middle">${escAttr(display.travel_label || 'TRAVEL')}</text>`;
+            }
+            svg += `<text x="${padL}" y="${H - 4}" fill="#666" font-size="10">${t0.toFixed(0)} ms</text>`;
+            svg += `<text x="${W - padR}" y="${H - 4}" fill="#666" font-size="10" text-anchor="end">${t1.toFixed(0)} ms</text>`;
+            svg += '</svg>';
+            plot.innerHTML = svg;
+        }
+
+        async function applyDiWaveform(di, mi, operation) {
+            const status = document.getElementById(`op_loop_status_${di}_${mi}`);
+            const label = operation === 'close' ? 'Close' : 'Trip';
+            const debounce = !!document.getElementById(`op_debounce_${operation}_${di}_${mi}`)?.checked;
+            const buttons = ['trip', 'close'].map(op => document.getElementById(`op_apply_${op}_${di}_${mi}`));
+            buttons.forEach(btn => { if (btn) btn.disabled = true; });
+            if (status) {
+                status.textContent = debounce
+                    ? `${label}: 1 ms debounce ×2, then writing the output lines…`
+                    : `${label}: writing the four output lines…`;
+            }
+            try {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 15000);
+                let result;
+                try {
+                    const resp = await fetch('/api/di/trip-waveform', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({
+                            mode: 'apply',
+                            operation,
+                            debounce,
+                            device_idx: di,
+                            module_idx: mi,
+                            channels: readTripChannels(di, mi),
+                        }),
+                        signal: controller.signal,
+                    });
+                    const text = await resp.text();
+                    result = text ? JSON.parse(text) : {};
+                    if (!resp.ok || !result.applied) {
+                        const why = result.error || `server rejected apply (${resp.status})`;
+                        const msg = `${label} was NOT applied: ${why}`;
+                        if (status) status.textContent = msg;
+                        showToast(msg, 'error');
+                        return;
+                    }
+                } catch (e) {
+                    const why = e.name === 'AbortError' ? 'timed out' : e.message;
+                    const msg = `${label} was NOT applied: ${why}`;
+                    if (status) status.textContent = msg;
+                    showToast(msg, 'error');
+                    return;
+                } finally {
+                    clearTimeout(timer);
+                }
+                drawDiWaveform(di, mi, result);
+                const used = result.channels_used || {};
+                const lines = Object.entries(used).map(([key, line]) => {
+                    const tail = String(line).split('/').slice(-2).join('/');
+                    return `${key}=${tail}`;
+                }).join(', ');
+                const msg = result.debounce
+                    ? `${label} APPLIED with 1 ms debounce ×2. Outputs written: ${lines}`
+                    : `${label} APPLIED. Outputs written: ${lines}`;
+                if (status) status.textContent = msg;
+                showToast(msg);
+            } finally {
+                buttons.forEach(btn => { if (btn) btn.disabled = false; });
+            }
+        }
+
+        function formatLoopStatus(data) {
+            let text = 'Stopped';
+            if (data.running) {
+                if (data.phase === 'wait') {
+                    const next = data.next_operation === 'close' ? 'close' : 'trip';
+                    text = `Cycle ${data.cycle} · ${next} in ${Number(data.wait_remaining_s || 0).toFixed(0)} s`;
+                } else if (data.phase === 'drive-close' || data.phase === 'arm-close') {
+                    text = `Cycle ${data.cycle} · initiating close`;
+                } else if (data.phase === 'drive-trip' || data.phase === 'arm-trip') {
+                    text = `Cycle ${data.cycle} · initiating trip`;
+                } else {
+                    text = data.phase || 'Running';
+                }
+            }
+            if (data.error) text += ` · ${data.error}`;
+            return text;
+        }
+
+        function applyLoopStatus(di, mi, data) {
+            const status = document.getElementById(`op_loop_status_${di}_${mi}`);
+            if (status) status.textContent = formatLoopStatus(data);
+            const start = document.getElementById(`op_start_${di}_${mi}`);
+            const stop = document.getElementById(`op_stop_${di}_${mi}`);
+            if (start) start.disabled = !!data.running;
+            if (stop) stop.disabled = !data.running;
+            window._opSeq = window._opSeq || {};
+            const key = `${di}_${mi}`;
+            const seq = window._opSeq[key] || { trip: 0, close: 0 };
+            if (data.trip && data.trip_seq !== seq.trip) {
+                seq.trip = data.trip_seq;
+                drawDiWaveform(di, mi, data.trip);
+            }
+            if (data.close && data.close_seq !== seq.close) {
+                seq.close = data.close_seq;
+                drawDiWaveform(di, mi, data.close);
+            }
+            window._opSeq[key] = seq;
+        }
+
+        function ensureLoopPoll(di, mi) {
+            window._opLoopTimer = window._opLoopTimer || {};
+            const key = `${di}_${mi}`;
+            if (window._opLoopTimer[key]) return;
+            window._opLoopTimer[key] = setInterval(() => pollOperationLoop(di, mi), 1000);
+        }
+
+        function clearLoopPoll(di, mi) {
+            window._opLoopTimer = window._opLoopTimer || {};
+            const key = `${di}_${mi}`;
+            if (window._opLoopTimer[key]) {
+                clearInterval(window._opLoopTimer[key]);
+                delete window._opLoopTimer[key];
+            }
+        }
+
+        async function pollOperationLoop(di, mi) {
+            const data = await apiCall(
+                `/api/di/operation-loop?device_idx=${di}&module_idx=${mi}`,
+                'GET', null, 8000, true
+            );
+            if (!data) return;
+            applyLoopStatus(di, mi, data);
+            if (!data.running) clearLoopPoll(di, mi);
+        }
+
+        function readOpLoopIntervalS(di, mi) {
+            const el = document.getElementById(`op_loop_interval_${di}_${mi}`);
+            const raw = parseFloat(el?.value);
+            if (!Number.isFinite(raw) || raw < 0) return null;
+            return raw;
+        }
+
+        function onOpLoopIntervalChange(di, mi) {
+            const intervalS = readOpLoopIntervalS(di, mi);
+            const start = document.getElementById(`op_start_${di}_${mi}`);
+            if (intervalS == null) {
+                if (start) start.textContent = 'Start loop';
+                return;
+            }
+            localStorage.setItem('op_loop_interval_s', String(intervalS));
+            if (start) start.textContent = `Start loop · ${intervalS} s`;
+        }
+
+        function onOpDebounceChange(di, mi) {
+            const trip = !!document.getElementById(`op_debounce_trip_${di}_${mi}`)?.checked;
+            const close = !!document.getElementById(`op_debounce_close_${di}_${mi}`)?.checked;
+            localStorage.setItem('op_debounce_trip', trip ? '1' : '0');
+            localStorage.setItem('op_debounce_close', close ? '1' : '0');
+        }
+
+        async function startOperationLoop(di, mi) {
+            const intervalS = readOpLoopIntervalS(di, mi);
+            if (intervalS == null) {
+                showToast('Loop gap must be a number >= 0', 'error');
+                return;
+            }
+            localStorage.setItem('op_loop_interval_s', String(intervalS));
+            const status = document.getElementById(`op_loop_status_${di}_${mi}`);
+            if (status) status.textContent = `Starting loop (${intervalS} s gap)…`;
+            const debounceTrip = !!document.getElementById(`op_debounce_trip_${di}_${mi}`)?.checked;
+            const debounceClose = !!document.getElementById(`op_debounce_close_${di}_${mi}`)?.checked;
+            const result = await apiCall('/api/di/operation-loop/start', 'POST', {
+                device_idx: di,
+                module_idx: mi,
+                channels: readTripChannels(di, mi),
+                interval_s: intervalS,
+                debounce_trip: debounceTrip,
+                debounce_close: debounceClose,
+            });
+            if (!result) return;
+            applyLoopStatus(di, mi, result);
+            if (result.running) ensureLoopPoll(di, mi);
+        }
+
+        async function stopOperationLoop(di, mi) {
+            const status = document.getElementById(`op_loop_status_${di}_${mi}`);
+            if (status) status.textContent = 'Stopping…';
+            const result = await apiCall('/api/di/operation-loop/stop', 'POST', {
+                device_idx: di,
+                module_idx: mi,
+            }, 15000);
+            if (result) applyLoopStatus(di, mi, result);
+            clearLoopPoll(di, mi);
         }
 
         function renderMappingView(di, mi, mod, deviceName, kind) {
@@ -912,11 +1339,14 @@
             const pairs = filterDiRelayPairsBySaved(
                 mod.di_channels || [], device.name, mod.name
             );
+            const lineOptions = diLineOptions(mod);
+            let html = renderTripWaveformPanel(di, mi, lineOptions);
             if (!pairs.length) {
-                return '<p style="color:#888;padding:12px;">No relays selected. Use the <strong>Select</strong> tab.</p>';
+                html += '<p style="color:#888;padding:12px;">No relays selected. Use the <strong>Select</strong> tab.</p>';
+                return html;
             }
             const lineCount = pairs.reduce((n, p) => n + (p.line0 ? 1 : 0) + (p.line1 ? 1 : 0), 0);
-            let html = `
+            html += `
             <div class="dio-module-toolbar">
                 <span style="color:#00d4ff;font-size:13px;">${pairs.length} relay(s) · ${lineCount} line(s)</span>
                 <button class="btn-secondary btn-sm" onclick="readSelectedDIModule(${di},${mi})">Read All</button>
@@ -1212,17 +1642,112 @@
             </div>`;
         }
 
+        const MVBCM_ODD_H = [3, 5, 7, 9, 11, 13, 15, 17, 19, 21];
+        const MVBCM_H1_FS_PEAK_V = 0.333 * 11 * Math.SQRT2;
+
         function renderAoModuleToolbar(di, mi, mod) {
             const count = mod.ao_channels?.length || 0;
             if (!count) return '';
             const unit = mod.ao_output_unit === 'current' ? 'mA' : 'V';
             const rmsLabel = unit === 'mA' ? 'Irms' : 'Vrms';
+            const savedIp = localStorage.getItem('mvbcm_board_ip') || '';
+            const savedCycles = localStorage.getItem('mvbcm_trip_cycles') || '1';
+            const savedDiTimes = localStorage.getItem('mvbcm_di_times') || '1';
+            const savedFaultCycles = localStorage.getItem('mvbcm_fault_cycles') || '1';
+            const savedAnalog = localStorage.getItem('mvbcm_analog');
+            const savedTripClose = localStorage.getItem('mvbcm_trip_close');
+            const savedCt = localStorage.getItem('mvbcm_ct');
+            const savedDi = localStorage.getItem('mvbcm_di_check');
+            const savedFault = localStorage.getItem('mvbcm_fault_trip_close');
+            // Default analog + trip on when never saved; CT / DI / fault off until selected.
+            const analogChecked = savedAnalog === null || savedAnalog === '1' ? 'checked' : '';
+            const tripChecked = savedTripClose === null || savedTripClose === '1' ? 'checked' : '';
+            const ctChecked = savedCt === '1' ? 'checked' : '';
+            const diChecked = savedDi === '1' ? 'checked' : '';
+            const faultChecked = savedFault === '1' ? 'checked' : '';
+            const hBoxes = MVBCM_ODD_H.map((n) => {
+                const onSaved = localStorage.getItem(`mvbcm_h${n}_on`);
+                const onChecked = n === 3
+                    ? (onSaved === null || onSaved === '1' ? 'checked' : '')
+                    : (onSaved === '1' ? 'checked' : '');
+                const pct = localStorage.getItem(`mvbcm_h${n}_pct`) || '10';
+                return `<label style="font-size:12px;color:#aaa;display:inline-flex;align-items:center;gap:4px;">
+                    <input type="checkbox" id="mvbcm_h${n}_on_${di}_${mi}" ${onChecked}
+                        onchange="onMvbcmModeChange(${di},${mi})">
+                    H${n}
+                    <input type="number" id="mvbcm_h${n}_${di}_${mi}" value="${escAttr(pct)}" min="0" max="100" step="1" style="width:52px;">
+                    %
+                </label>`;
+            }).join('');
+            const aoView = localStorage.getItem(`ao_view_${di}_${mi}`) || 'direct';
+            const testView = aoView === 'test';
+            const viewToggle = unit === 'mA' ? `
+                    <button type="button" class="tab-btn-module ${testView ? 'active' : ''}" id="ao_view_test_${di}_${mi}" onclick="setAoView(${di},${mi},'test')">Test</button>
+                    <button type="button" class="tab-btn-module ${testView ? '' : 'active'}" id="ao_view_direct_${di}_${mi}" onclick="setAoView(${di},${mi},'direct')">Direct</button>` : '';
+            const mvbcm = unit === 'mA' ? `
+            <div class="mvbcm-panel" id="mvbcm_panel_${di}_${mi}" style="display:${testView ? 'block' : 'none'};">
+                <div class="dio-module-toolbar">
+                    <span style="color:#00d4ff;font-size:13px;">tc1 tc2 cc imtr 1 mA · iph 10%</span>
+                    <label style="font-size:12px;color:#aaa;">Board IP
+                        <input id="mvbcm_ip_${di}_${mi}" value="${escAttr(savedIp)}" placeholder="192.168.1.50" style="width:160px;margin-left:6px;">
+                    </label>
+                    <label style="font-size:12px;color:#aaa;display:inline-flex;align-items:center;gap:4px;">
+                        <input type="checkbox" id="mvbcm_analog_${di}_${mi}" ${analogChecked}
+                            onchange="onMvbcmModeChange(${di},${mi})">
+                        Analog
+                    </label>
+                    <label style="font-size:12px;color:#aaa;display:inline-flex;align-items:center;gap:4px;">
+                        <input type="checkbox" id="mvbcm_ct_${di}_${mi}" ${ctChecked}
+                            onchange="onMvbcmModeChange(${di},${mi})">
+                        CT
+                    </label>
+                    <label style="font-size:12px;color:#aaa;display:inline-flex;align-items:center;gap:4px;">
+                        <input type="checkbox" id="mvbcm_trip_${di}_${mi}" ${tripChecked}
+                            onchange="onMvbcmModeChange(${di},${mi})">
+                        Trip/close
+                    </label>
+                    <label style="font-size:12px;color:#aaa;display:inline-flex;align-items:center;gap:4px;">
+                        <input type="checkbox" id="mvbcm_di_${di}_${mi}" ${diChecked}
+                            onchange="onMvbcmModeChange(${di},${mi})">
+                        DI check
+                    </label>
+                    <label style="font-size:12px;color:#aaa;display:inline-flex;align-items:center;gap:4px;">
+                        <input type="checkbox" id="mvbcm_fault_${di}_${mi}" ${faultChecked}
+                            onchange="onMvbcmModeChange(${di},${mi})">
+                        Fault trip/close
+                    </label>
+                    <label style="font-size:12px;color:#aaa;">Cycles
+                        <input type="number" id="mvbcm_cycles_${di}_${mi}" value="${escAttr(savedCycles)}" min="1" step="1" style="width:64px;margin-left:6px;">
+                    </label>
+                    <label style="font-size:12px;color:#aaa;">Times
+                        <input type="number" id="mvbcm_di_times_${di}_${mi}" value="${escAttr(savedDiTimes)}" min="1" step="1" style="width:64px;margin-left:6px;">
+                    </label>
+                    <label style="font-size:12px;color:#aaa;">Fault cycles
+                        <input type="number" id="mvbcm_fault_cycles_${di}_${mi}" value="${escAttr(savedFaultCycles)}" min="1" step="1" style="width:64px;margin-left:6px;">
+                    </label>
+                    <button class="btn-warning btn-sm" id="mvbcm_run_${di}_${mi}" onclick="runMvbcm(${di},${mi})">Run</button>
+                    <button class="btn-warning btn-sm" id="mvbcm_faultcur_${di}_${mi}" onclick="runMvbcmEvent(${di},${mi},'fault-current','Fault current')">Fault current</button>
+                    <button class="btn-warning btn-sm" id="mvbcm_closeev_${di}_${mi}" onclick="runMvbcmEvent(${di},${mi},'close-event','Close event')">Close event</button>
+                    <button class="btn-warning btn-sm" id="mvbcm_emc_${di}_${mi}" onclick="runMvbcmEvent(${di},${mi},'emc','EMC')">EMC</button>
+                    <button class="btn-danger btn-sm" id="mvbcm_stop_${di}_${mi}" onclick="stopMvbcm(${di},${mi})" disabled>Stop</button>
+                </div>
+                <div class="dio-module-toolbar" id="mvbcm_hrow_${di}_${mi}">
+                    <span style="color:#00d4ff;font-size:12px;">Odd H % of live peak</span>
+                    ${hBoxes}
+                </div>
+                <div class="trip-wave-meta" id="mvbcm_status_${di}_${mi}">Idle</div>
+                <div class="mvbcm-log" id="mvbcm_log_${di}_${mi}"></div>
+            </div>` : '';
             return `
             <div class="dio-module-toolbar" id="ao_toolbar_${di}_${mi}">
                 <span style="color:#00d4ff;font-size:13px;">Analog Output (${count} ch) · ${unit}</span>
+                ${viewToggle}
+                <span id="ao_direct_actions_${di}_${mi}" style="display:${unit === 'mA' && testView ? 'none' : 'inline-flex'};gap:8px;align-items:center;">
                 <button class="btn-warning btn-sm" onclick="writeAOModule(${di},${mi})">Write All</button>
                 <button class="btn-primary btn-sm" onclick="openAoConfigPanel(${di},${mi})">Write Config</button>
+                </span>
             </div>
+            <div id="ao_direct_cfg_${di}_${mi}" style="display:${unit === 'mA' && testView ? 'none' : 'block'};">
             <div class="ao-config-panel" id="ao_config_panel_${di}_${mi}" style="display:none;">
                 <div class="ao-config-header">
                     <span class="ao-config-title">You can configure and write to all channels at once</span>
@@ -1256,7 +1781,9 @@
                     <button class="btn-secondary btn-sm" onclick="selectAllAoChannels(${di},${mi},false)">Clear</button>
                     <button class="btn-warning" onclick="writeAOConfigModule(${di},${mi})">Apply Config to Selected</button>
                 </div>
-            </div>`;
+            </div>
+            </div>
+            ${mvbcm}`;
         }
 
         function renderDigitalChannelRow(di, mi, ci, channel, mod, device) {
@@ -1343,7 +1870,9 @@
         }
 
         function renderModuleChannels(di, mi, mod, device) {
-            let html = '';
+            let html = (mod.di_channels || []).length
+                ? renderTripWaveformPanel(di, mi, diLineOptions(mod))
+                : '';
             if (moduleHasDigitalOutput(mod)) {
                 html += renderDigitalModuleToolbar(di, mi, mod, null, device);
             } else if ((mod.di_channels?.length || 0) > 0) {
@@ -1368,9 +1897,16 @@
                     <span class="channel-value" id="val_${id}">-- V</span>
                 </div>`;
             });
-            (mod.ao_channels || []).forEach((ch, ci) => {
-                html += renderAoChannelRow(di, mi, ci, ch, mod);
-            });
+            const aoList = mod.ao_channels || [];
+            if (aoList.length) {
+                const aoView = localStorage.getItem(`ao_view_${di}_${mi}`) || 'direct';
+                const hideAo = (mod.ao_output_unit === 'current') && aoView === 'test';
+                html += `<div id="ao_direct_ch_${di}_${mi}" style="display:${hideAo ? 'none' : 'block'};">`;
+                aoList.forEach((ch, ci) => {
+                    html += renderAoChannelRow(di, mi, ci, ch, mod);
+                });
+                html += `</div>`;
+            }
             (mod.di_channels || []).forEach((ch, ci) => {
                 html += renderDigitalInputRow(di, mi, ci, ch);
             });
@@ -1445,8 +1981,311 @@
                 `;
                 panelsContainer.appendChild(panel);
             });
+            applyAllAoViews();
+            resumeMvbcmIfRunning();
+        }
 
+        function setAoView(di, mi, view) {
+            localStorage.setItem(`ao_view_${di}_${mi}`, view);
+            applyAoView(di, mi);
+        }
 
+        function applyAoView(di, mi) {
+            const test = localStorage.getItem(`ao_view_${di}_${mi}`) === 'test';
+            const setDisp = (id, value) => {
+                const el = document.getElementById(id);
+                if (el) el.style.display = value;
+            };
+            setDisp(`mvbcm_panel_${di}_${mi}`, test ? 'block' : 'none');
+            setDisp(`ao_direct_actions_${di}_${mi}`, test ? 'none' : 'inline-flex');
+            setDisp(`ao_direct_cfg_${di}_${mi}`, test ? 'none' : 'block');
+            setDisp(`ao_direct_ch_${di}_${mi}`, test ? 'none' : 'block');
+            const testBtn = document.getElementById(`ao_view_test_${di}_${mi}`);
+            const dirBtn = document.getElementById(`ao_view_direct_${di}_${mi}`);
+            if (testBtn) testBtn.classList.toggle('active', test);
+            if (dirBtn) dirBtn.classList.toggle('active', !test);
+        }
+
+        function applyAllAoViews() {
+            document.querySelectorAll('[id^="ao_view_test_"]').forEach((btn) => {
+                const match = btn.id.match(/^ao_view_test_(\d+)_(\d+)$/);
+                if (match) applyAoView(Number(match[1]), Number(match[2]));
+            });
+        }
+
+        function escText(s) {
+            return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        }
+
+        function mvbcmRowHtml(row) {
+            const cls = row.result === 'PASS' ? 'log-info' : 'log-error';
+            const note = row.note ? ` (${escText(row.note)})` : '';
+            const measured = row.measured === '' || row.measured == null ? '-' : escText(row.measured);
+            return `<div class="log-entry ${cls}">${escText(row.result)} ${escText(row.test_id)} step ${escText(row.step)} ${escText(row.signal)} ${escText(row.phase)} ${escText(row.stimulus_value)} ${escText(row.unit)} measured ${measured} [${escText(row.min)}, ${escText(row.max)}]${note}</div>`;
+        }
+
+        function paintMvbcm(di, mi, data) {
+            const statusEl = document.getElementById(`mvbcm_status_${di}_${mi}`);
+            const logEl = document.getElementById(`mvbcm_log_${di}_${mi}`);
+            const runBtn = document.getElementById(`mvbcm_run_${di}_${mi}`);
+            const faultBtn = document.getElementById(`mvbcm_faultcur_${di}_${mi}`);
+            const closeBtn = document.getElementById(`mvbcm_closeev_${di}_${mi}`);
+            const emcBtn = document.getElementById(`mvbcm_emc_${di}_${mi}`);
+            const stopBtn = document.getElementById(`mvbcm_stop_${di}_${mi}`);
+            if (!statusEl) return false;
+            if (runBtn) runBtn.disabled = !!data.running;
+            if (faultBtn) faultBtn.disabled = !!data.running;
+            if (closeBtn) closeBtn.disabled = !!data.running;
+            if (emcBtn) emcBtn.disabled = !!data.running;
+            if (stopBtn) stopBtn.disabled = !data.running;
+            const stopped = !!(data.stopped || (data.error || '').toLowerCase().includes('stopped'));
+            const tail = data.error ? ` — ${data.error}` : '';
+            if (data.running) {
+                statusEl.textContent = `Running · ${data.rows.length} result(s)`;
+            } else if (data.done) {
+                statusEl.textContent = stopped
+                    ? `Stopped · ${data.passed} pass, ${data.failed} fail${tail}`
+                    : `${data.passed} pass, ${data.failed} fail${tail}`;
+            } else {
+                statusEl.textContent = 'Idle';
+            }
+            if (logEl) {
+                logEl.innerHTML = (data.rows || []).map(mvbcmRowHtml).join('');
+                logEl.scrollTop = logEl.scrollHeight;
+            }
+            return true;
+        }
+
+        async function pollMvbcm(di, mi) {
+            if (window._mvbcmPoll) clearInterval(window._mvbcmPoll);
+            const tick = async () => {
+                if (!document.getElementById(`mvbcm_status_${di}_${mi}`)) {
+                    clearInterval(window._mvbcmPoll);
+                    window._mvbcmPoll = null;
+                    return;
+                }
+                const data = await apiCall('/api/mvbcm/status', 'GET', null, 8000, true);
+                if (!data) return;
+                paintMvbcm(di, mi, data);
+                if (!data.running) {
+                    clearInterval(window._mvbcmPoll);
+                    window._mvbcmPoll = null;
+                }
+            };
+            await tick();
+            window._mvbcmPoll = setInterval(tick, 500);
+        }
+
+        async function resumeMvbcmIfRunning() {
+            const data = await apiCall('/api/mvbcm/status', 'GET', null, 4000, true);
+            if (!data || data.device_idx == null) return;
+            if (!data.running && !data.done) return;
+            if (!document.getElementById(`mvbcm_status_${data.device_idx}_${data.module_idx}`)) return;
+            if (data.running) pollMvbcm(data.device_idx, data.module_idx);
+            else paintMvbcm(data.device_idx, data.module_idx, data);
+        }
+
+        function readMvbcmHarmonics(di, mi) {
+            const selected = [];
+            for (const n of MVBCM_ODD_H) {
+                const on = !!document.getElementById(`mvbcm_h${n}_on_${di}_${mi}`)?.checked;
+                const pct = parseFloat(document.getElementById(`mvbcm_h${n}_${di}_${mi}`)?.value);
+                if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+                    localStorage.setItem(`mvbcm_h${n}_pct`, String(pct));
+                }
+                localStorage.setItem(`mvbcm_h${n}_on`, on ? '1' : '0');
+                if (!on) continue;
+                if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+                    return { error: `H${n} % must be 0–100` };
+                }
+                if (pct > 0) selected.push({ order: n, pct });
+            }
+            return { selected };
+        }
+
+        function onMvbcmModeChange(di, mi) {
+            const analogEl = document.getElementById(`mvbcm_analog_${di}_${mi}`);
+            const ctEl = document.getElementById(`mvbcm_ct_${di}_${mi}`);
+            const tripEl = document.getElementById(`mvbcm_trip_${di}_${mi}`);
+            const diEl = document.getElementById(`mvbcm_di_${di}_${mi}`);
+            const faultEl = document.getElementById(`mvbcm_fault_${di}_${mi}`);
+            if (!analogEl || !tripEl) return;
+            localStorage.setItem('mvbcm_analog', analogEl.checked ? '1' : '0');
+            localStorage.setItem('mvbcm_ct', ctEl?.checked ? '1' : '0');
+            localStorage.setItem('mvbcm_trip_close', tripEl.checked ? '1' : '0');
+            localStorage.setItem('mvbcm_di_check', diEl?.checked ? '1' : '0');
+            localStorage.setItem('mvbcm_fault_trip_close', faultEl?.checked ? '1' : '0');
+            readMvbcmHarmonics(di, mi);
+        }
+
+        function mvbcmModeLabel(analog, ct, tripClose, cycles, diCheck, diTimes, faultCheck, faultCycles, hnList) {
+            const parts = [];
+            const hn = (hnList || []).map((h) => `H${h.order} ${h.pct}%`).join('+');
+            if (analog) parts.push(hn ? `analog + ${hn}` : 'analog');
+            if (ct) parts.push(hn ? `CT + ${hn}` : 'CT');
+            if (diCheck) parts.push(`DI check ×${diTimes}`);
+            if (faultCheck) parts.push(`fault trip/close ×${faultCycles}`);
+            if (tripClose) parts.push(`trip/close ×${cycles}`);
+            return parts.length ? parts.join(' + ') : 'nothing selected';
+        }
+
+        async function runMvbcm(di, mi) {
+            const input = document.getElementById(`mvbcm_ip_${di}_${mi}`);
+            const board = (input?.value || '').trim();
+            if (!board) {
+                showToast('Enter the board IP', 'error');
+                return;
+            }
+            const analog = !!document.getElementById(`mvbcm_analog_${di}_${mi}`)?.checked;
+            const ct = !!document.getElementById(`mvbcm_ct_${di}_${mi}`)?.checked;
+            const tripClose = !!document.getElementById(`mvbcm_trip_${di}_${mi}`)?.checked;
+            const diCheck = !!document.getElementById(`mvbcm_di_${di}_${mi}`)?.checked;
+            const faultCheck = !!document.getElementById(`mvbcm_fault_${di}_${mi}`)?.checked;
+            if (!analog && !ct && !tripClose && !diCheck && !faultCheck) {
+                showToast('Select Analog, CT, Trip/close, DI check, and/or Fault trip/close', 'error');
+                return;
+            }
+            const cyclesRaw = document.getElementById(`mvbcm_cycles_${di}_${mi}`)?.value;
+            const tripCloseCycles = parseInt(cyclesRaw, 10);
+            if (tripClose && (!Number.isFinite(tripCloseCycles) || tripCloseCycles < 1)) {
+                showToast('Trip/close cycles must be >= 1', 'error');
+                return;
+            }
+            const diTimesRaw = document.getElementById(`mvbcm_di_times_${di}_${mi}`)?.value;
+            const diTimes = parseInt(diTimesRaw, 10);
+            if (diCheck && (!Number.isFinite(diTimes) || diTimes < 1)) {
+                showToast('DI check times must be >= 1', 'error');
+                return;
+            }
+            const faultCyclesRaw = document.getElementById(`mvbcm_fault_cycles_${di}_${mi}`)?.value;
+            const faultCycles = parseInt(faultCyclesRaw, 10);
+            if (faultCheck && (!Number.isFinite(faultCycles) || faultCycles < 1)) {
+                showToast('Fault trip/close cycles must be >= 1', 'error');
+                return;
+            }
+            const hnRead = readMvbcmHarmonics(di, mi);
+            if (hnRead.error) {
+                showToast(hnRead.error, 'error');
+                return;
+            }
+            const hnList = hnRead.selected || [];
+            if ((analog || ct) && hnList.length) {
+                const sumPct = hnList.reduce((acc, h) => acc + h.pct, 0);
+                const aoPeak = MVBCM_H1_FS_PEAK_V * (1 + sumPct / 100);
+                if (aoPeak > 10) {
+                    showToast(
+                        `H1+harmonics peak ${aoPeak.toFixed(2)} V > 10 V at 100% FS (Σ Hn% = ${sumPct})`,
+                        'error'
+                    );
+                    return;
+                }
+            }
+            localStorage.setItem('mvbcm_board_ip', board);
+            localStorage.setItem('mvbcm_analog', analog ? '1' : '0');
+            localStorage.setItem('mvbcm_ct', ct ? '1' : '0');
+            localStorage.setItem('mvbcm_trip_close', tripClose ? '1' : '0');
+            localStorage.setItem('mvbcm_di_check', diCheck ? '1' : '0');
+            localStorage.setItem('mvbcm_fault_trip_close', faultCheck ? '1' : '0');
+            if (Number.isFinite(tripCloseCycles) && tripCloseCycles >= 1) {
+                localStorage.setItem('mvbcm_trip_cycles', String(tripCloseCycles));
+            }
+            if (Number.isFinite(diTimes) && diTimes >= 1) {
+                localStorage.setItem('mvbcm_di_times', String(diTimes));
+            }
+            if (Number.isFinite(faultCycles) && faultCycles >= 1) {
+                localStorage.setItem('mvbcm_fault_cycles', String(faultCycles));
+            }
+            const logEl = document.getElementById(`mvbcm_log_${di}_${mi}`);
+            if (logEl) logEl.innerHTML = '';
+            const statusEl = document.getElementById(`mvbcm_status_${di}_${mi}`);
+            const runBtn = document.getElementById(`mvbcm_run_${di}_${mi}`);
+            const faultBtn = document.getElementById(`mvbcm_faultcur_${di}_${mi}`);
+            const closeBtn = document.getElementById(`mvbcm_closeev_${di}_${mi}`);
+            const emcBtn = document.getElementById(`mvbcm_emc_${di}_${mi}`);
+            const stopBtn = document.getElementById(`mvbcm_stop_${di}_${mi}`);
+            if (statusEl) {
+                statusEl.textContent = `Starting… (${mvbcmModeLabel(analog, ct, tripClose, tripCloseCycles, diCheck, diTimes, faultCheck, faultCycles, hnList)})`;
+            }
+            if (runBtn) runBtn.disabled = true;
+            if (faultBtn) faultBtn.disabled = true;
+            if (closeBtn) closeBtn.disabled = true;
+            if (emcBtn) emcBtn.disabled = true;
+            if (stopBtn) stopBtn.disabled = false;
+            const started = await apiCall('/api/mvbcm/run', 'POST', {
+                device_idx: di,
+                module_idx: mi,
+                board,
+                analog,
+                ct,
+                harmonics: hnList,
+                harmonic_h3_pct: hnList.find((h) => h.order === 3)?.pct ?? 10,
+                di_check: diCheck,
+                di_cycles: diCheck ? diTimes : 1,
+                fault_trip_close: faultCheck,
+                fault_cycles: faultCheck ? faultCycles : 1,
+                trip_close: tripClose,
+                trip_close_cycles: tripClose ? tripCloseCycles : 1,
+            }, 15000);
+            if (!started) {
+                if (statusEl) statusEl.textContent = 'Idle';
+                if (runBtn) runBtn.disabled = false;
+                if (faultBtn) faultBtn.disabled = false;
+                if (closeBtn) closeBtn.disabled = false;
+                if (emcBtn) emcBtn.disabled = false;
+                if (stopBtn) stopBtn.disabled = true;
+                return;
+            }
+            pollMvbcm(di, mi);
+        }
+
+        async function runMvbcmEvent(di, mi, path, label) {
+            const input = document.getElementById(`mvbcm_ip_${di}_${mi}`);
+            const board = (input?.value || '').trim();
+            if (!board) {
+                showToast('Enter the board IP', 'error');
+                return;
+            }
+            localStorage.setItem('mvbcm_board_ip', board);
+            const logEl = document.getElementById(`mvbcm_log_${di}_${mi}`);
+            if (logEl) logEl.innerHTML = '';
+            const statusEl = document.getElementById(`mvbcm_status_${di}_${mi}`);
+            const runBtn = document.getElementById(`mvbcm_run_${di}_${mi}`);
+            const faultBtn = document.getElementById(`mvbcm_faultcur_${di}_${mi}`);
+            const closeBtn = document.getElementById(`mvbcm_closeev_${di}_${mi}`);
+            const emcBtn = document.getElementById(`mvbcm_emc_${di}_${mi}`);
+            const stopBtn = document.getElementById(`mvbcm_stop_${di}_${mi}`);
+            if (statusEl) statusEl.textContent = `Starting ${label}…`;
+            if (runBtn) runBtn.disabled = true;
+            if (faultBtn) faultBtn.disabled = true;
+            if (closeBtn) closeBtn.disabled = true;
+            if (emcBtn) emcBtn.disabled = true;
+            if (stopBtn) stopBtn.disabled = false;
+            const started = await apiCall(`/api/mvbcm/${path}`, 'POST', {
+                device_idx: di,
+                module_idx: mi,
+                board,
+            }, 15000);
+            if (!started) {
+                if (statusEl) statusEl.textContent = 'Idle';
+                if (runBtn) runBtn.disabled = false;
+                if (faultBtn) faultBtn.disabled = false;
+                if (closeBtn) closeBtn.disabled = false;
+                if (emcBtn) emcBtn.disabled = false;
+                if (stopBtn) stopBtn.disabled = true;
+                return;
+            }
+            pollMvbcm(di, mi);
+        }
+
+        async function stopMvbcm(di, mi) {
+            const stopBtn = document.getElementById(`mvbcm_stop_${di}_${mi}`);
+            if (stopBtn) stopBtn.disabled = true;
+            const statusEl = document.getElementById(`mvbcm_status_${di}_${mi}`);
+            if (statusEl) statusEl.textContent = 'Stopping…';
+            await apiCall('/api/mvbcm/stop', 'POST', {
+                device_idx: di,
+                module_idx: mi,
+            }, 8000);
         }
 
         function updateAoChannelControls(id) {

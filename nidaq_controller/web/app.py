@@ -44,10 +44,11 @@ from daq_io.output import (
     convert_to_output_level,
 )
 from daq_io.digital_io import DigitalIOController
+from daq_io.di_waveform import build_close_waveform, build_trip_waveform
 from constants import (
     DEFAULT_HOST, DEFAULT_LOG_LEVEL, DEFAULT_SAMPLE_RATE,
     DEFAULT_SAMPLES_PER_CHANNEL, MAX_LOG_ENTRIES, DEFAULT_PORT,
-    NETWORK_DEVICE_ADD_TIMEOUT, MILLIAMPS_TO_AMPS
+    NETWORK_DEVICE_ADD_TIMEOUT, MILLIAMPS_TO_AMPS, OPERATION_INTERVAL_S,
 )
 
 # Initialize
@@ -66,6 +67,21 @@ _ao_controllers: dict = {}
 _ao_module_locks: dict = {}
 _ao_locks_guard = threading.Lock()
 _dio_controllers: dict = {}
+_mvbcm_lock = threading.Lock()
+_mvbcm_stop = threading.Event()
+_mvbcm_state = {
+    'running': False,
+    'done': False,
+    'stopped': False,
+    'error': '',
+    'rows': [],
+    'passed': 0,
+    'failed': 0,
+    'device_idx': None,
+    'module_idx': None,
+    'board': '',
+    'device': '',
+}
 
 
 def _ao_task_key(device_idx: int, module_idx: int, channel: str) -> str:
@@ -162,6 +178,44 @@ def get_dio_controller(device_idx: int, module_idx: int, module):
     if key not in _dio_controllers:
         _dio_controllers[key] = DigitalIOController(task_manager, module)
     return _dio_controllers[key]
+
+
+def _find_trip_dio_indices(prefer_name: str | None = None):
+    """Locate USB trip/close DO module indices (same device Apply trip uses).
+
+    Prefers ``prefer_name`` (e.g. Dev9), then any USB-6509 with DO lines.
+    Returns ``(device_idx, module_idx, module)``.
+    """
+    devices = device_manager.get_all_devices()
+    if not devices:
+        raise RuntimeError("No NI devices discovered for trip/close")
+    candidates = []
+    for di, device in enumerate(devices):
+        modules = list(device.modules or [])
+        if not modules and list(getattr(device, "do_channels", None) or []):
+            # Standalone USB DO device (e.g. USB-6509) with no child modules.
+            modules = [device]
+        for mi, module in enumerate(modules):
+            do_channels = list(getattr(module, "do_channels", None) or [])
+            if not do_channels:
+                continue
+            name = getattr(module, "name", "") or ""
+            product = (getattr(module, "product_type", "") or "").upper()
+            if prefer_name and name != prefer_name and device.name != prefer_name:
+                continue
+            score = len(do_channels)
+            if "6509" in product or "6509" in name.upper():
+                score += 1000
+            if prefer_name and (name == prefer_name or device.name == prefer_name):
+                score += 5000
+            candidates.append((score, di, mi, module))
+    if prefer_name and not candidates:
+        raise RuntimeError(f"No digital module matching {prefer_name!r} for trip/close")
+    if not candidates:
+        raise RuntimeError("No digital-output module found for trip/close (need USB-6509)")
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _score, di, mi, module = candidates[0]
+    return di, mi, module
 
 
 def get_ao_controller(device_idx: int, module_idx: int, module):
@@ -870,6 +924,656 @@ def api_ao_stop():
         return _api_error('AO stop', e, di=di, mi=mi)
 
 
+def _board_url(text: str) -> str:
+    """Accept an IP, host:port, or full URL. Bare hosts get port 8080."""
+    raw = (text or '').strip().rstrip('/')
+    if not raw:
+        raise ValueError('Board IP is required')
+    if '://' not in raw:
+        if ':' not in raw:
+            raw = f'{raw}:8080'
+        raw = 'http://' + raw
+    return raw
+
+
+def _stop_module_ao(di: int, mi: int) -> str:
+    """Release this module's analog output so the test task can take it."""
+    _device, module, error = get_controller(di, mi)
+    if error:
+        raise RuntimeError(error)
+    controller = get_ao_controller(di, mi, module)
+    with _ao_module_lock(di, mi):
+        prefix = f"ao_{di}_{mi}_"
+        for task_key in list(_active_ao_tasks.keys()):
+            if task_key.startswith(prefix):
+                controller.stop_output(_active_ao_tasks[task_key])
+                del _active_ao_tasks[task_key]
+        task_manager.clear_tasks_for_device(module.name)
+    return module.name
+
+
+def _stop_modules_by_product(token: str) -> None:
+    """Release every module of this product so a second AO task can open."""
+    needle = token.upper()
+    for di, device in enumerate(device_manager.get_all_devices()):
+        for mi, module in enumerate(device.modules):
+            if needle in (module.product_type or '').upper():
+                _stop_module_ao(di, mi)
+
+
+def _mvbcm_counts(rows: list) -> tuple:
+    passed = sum(1 for row in rows if row.get('result') == 'PASS')
+    return passed, len(rows) - passed
+
+
+@app.route('/api/mvbcm/status')
+def api_mvbcm_status():
+    """API: Current AI-01 run, including rows scored so far."""
+    with _mvbcm_lock:
+        passed, failed = _mvbcm_counts(_mvbcm_state['rows'])
+        return jsonify({
+            'running': _mvbcm_state['running'],
+            'done': _mvbcm_state['done'],
+            'stopped': _mvbcm_state.get('stopped', False),
+            'error': _mvbcm_state['error'],
+            'rows': list(_mvbcm_state['rows']),
+            'passed': passed,
+            'failed': failed,
+            'device_idx': _mvbcm_state['device_idx'],
+            'module_idx': _mvbcm_state['module_idx'],
+            'board': _mvbcm_state['board'],
+            'device': _mvbcm_state['device'],
+        })
+
+
+@app.route('/api/mvbcm/stop', methods=['POST'])
+def api_mvbcm_stop():
+    """API: Request stop of the in-flight MV BCM run."""
+    with _mvbcm_lock:
+        running = _mvbcm_state['running']
+    if not running:
+        return jsonify({'stopped': False, 'message': 'No test running'})
+    _mvbcm_stop.set()
+    add_log('MV BCM stop requested')
+    return jsonify({'stopped': True})
+
+
+@app.route('/api/mvbcm/run', methods=['POST'])
+def api_mvbcm_run():
+    """API: Run the enabled MV BCM group against the board live API."""
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        di, mi, err = _require_indices(data)
+        if err:
+            return err
+        try:
+            board = _board_url(data.get('board', ''))
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+
+        # Independent sections: analog / CT / trip_close / di_check.
+        if 'analog' in data:
+            run_analog = bool(data.get('analog'))
+        else:
+            run_analog = True
+        run_ct = bool(data.get('ct', False))
+        trip_close = bool(data.get('trip_close', True))
+        run_di = bool(data.get('di_check', False))
+        run_fault = bool(data.get('fault_trip_close', False))
+        if not run_analog and not run_ct and not trip_close and not run_di and not run_fault:
+            return jsonify({
+                'error': 'Select Analog, CT, Trip/close, DI check, and/or Fault trip/close',
+            }), 400
+        try:
+            trip_close_cycles = int(data.get('trip_close_cycles', 1))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'trip_close_cycles must be an integer'}), 400
+        if trip_close and trip_close_cycles < 1:
+            return jsonify({'error': 'trip_close_cycles must be >= 1'}), 400
+        try:
+            di_cycles = int(data.get('di_cycles', 1))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'di_cycles must be an integer'}), 400
+        if run_di and di_cycles < 1:
+            return jsonify({'error': 'di_cycles must be >= 1'}), 400
+        try:
+            fault_cycles = int(data.get('fault_cycles', 1))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'fault_cycles must be an integer'}), 400
+        if run_fault and fault_cycles < 1:
+            return jsonify({'error': 'fault_cycles must be >= 1'}), 400
+        try:
+            harmonic_h3_pct = float(data.get('harmonic_h3_pct', 10.0))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'harmonic_h3_pct must be a number'}), 400
+        harmonic_map = {}
+        repo_root = Path(__file__).resolve().parents[2]
+        if str(repo_root) not in sys.path:
+            sys.path.append(str(repo_root))
+        try:
+            from nidaq_controller.mvbcm.harmonic_ops import normalize_harmonics
+        except ModuleNotFoundError:
+            from mvbcm.harmonic_ops import normalize_harmonics
+        try:
+            harmonic_map = normalize_harmonics(
+                data.get('harmonics'),
+                fallback_h3_pct=harmonic_h3_pct,
+                require=False,
+            )
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        run_iph_h = bool(run_analog and harmonic_map)
+        run_imtr_h = bool(run_ct and harmonic_map)
+
+        _device, module, error = get_controller(di, mi)
+        if error:
+            return jsonify({'error': error}), 400
+        if '9266' not in (module.product_type or '').upper():
+            return jsonify({'error': 'This test runs on an NI-9266'}), 400
+
+        with _mvbcm_lock:
+            if _mvbcm_state['running']:
+                return jsonify({'error': 'A test is already running'}), 409
+            _mvbcm_stop.clear()
+            _mvbcm_state.update({
+                'running': True,
+                'done': False,
+                'stopped': False,
+                'error': '',
+                'rows': [],
+                'passed': 0,
+                'failed': 0,
+                'device_idx': di,
+                'module_idx': mi,
+                'board': board,
+                'device': module.name,
+            })
+
+        device_name = module.name
+        trip_device = (data.get('trip_device') or '').strip() or None
+
+        def _should_stop() -> bool:
+            return _mvbcm_stop.is_set()
+
+        def _worker():
+            rows = []
+            stopped = False
+            try:
+                repo_root = Path(__file__).resolve().parents[2]
+                if str(repo_root) not in sys.path:
+                    sys.path.append(str(repo_root))
+                from nidaq_controller.mvbcm.run_mvbcm import (
+                    append_results,
+                    run_groups,
+                    DEFAULT_RESULTS,
+                )
+                from nidaq_controller.mvbcm.sheet import load_steps
+                from nidaq_controller.mvbcm.channel_map import enabled_groups
+                from nidaq_controller.mvbcm.breaker_ops import (
+                    EVENT_SETTLE_S,
+                    MvbcmStopped,
+                    default_trip_channels,
+                    device_name_from_channels,
+                    run_trip_close_test,
+                )
+                from nidaq_controller.mvbcm.ct_ops import run_ct_peak_test
+                from nidaq_controller.mvbcm.di_ops import DI_SETTLE_S, run_di_check_test
+                from nidaq_controller.mvbcm.fault_ops import (
+                    FAULT_EVENT_WAIT_S,
+                    run_fault_trip_close_test,
+                )
+                from nidaq_controller.mvbcm.harmonic_ops import run_harmonic_test
+
+                _stop_module_ao(di, mi)
+                _stop_modules_by_product('9264')
+                parts = []
+                if run_analog:
+                    parts.append('analog')
+                if run_ct:
+                    parts.append('CT')
+                if run_iph_h or run_imtr_h:
+                    hn = '+'.join(
+                        f'H{n} {pct:g}%' for n, pct in harmonic_map.items()
+                    )
+                    who = []
+                    if run_iph_h:
+                        who.append('iph')
+                    if run_imtr_h:
+                        who.append('imtr')
+                    parts.append(f'harmonic {"+".join(who)} {hn}')
+                if run_di:
+                    parts.append(f'DI check×{di_cycles}')
+                if run_fault:
+                    parts.append(f'fault trip/close×{fault_cycles}')
+                if trip_close:
+                    parts.append(f'trip/close×{trip_close_cycles}')
+                add_log(
+                    f"MV BCM run started on {device_name} -> {board} "
+                    f"({', '.join(parts)})"
+                )
+
+                def _on_row(row):
+                    with _mvbcm_lock:
+                        _mvbcm_state['rows'].append(row)
+
+                if run_analog:
+                    rows = run_groups(
+                        enabled_groups(),
+                        load_steps(),
+                        board=board,
+                        device=device_name,
+                        settle=3.0,
+                        timeout=5.0,
+                        on_row=_on_row,
+                        should_stop=_should_stop,
+                    )
+
+                if run_ct and not _should_stop():
+                    from nidaq_controller.mvbcm.stimuli.voltage import find_9264
+                    ct_device = find_9264()
+                    add_log(
+                        f"MV BCM CT (MTR-03 peak + AI-02 RMS, 11 each) "
+                        f"on {ct_device} ao0"
+                    )
+                    _stop_module_ao(di, mi)
+                    _stop_modules_by_product('9264')
+                    ct_rows = run_ct_peak_test(
+                        board,
+                        device=ct_device,
+                        settle=3.0,
+                        timeout=5.0,
+                        on_row=_on_row,
+                        should_stop=_should_stop,
+                        include_peak=True,
+                        include_rms=True,
+                    )
+                    rows.extend(ct_rows)
+
+                if (run_iph_h or run_imtr_h) and not _should_stop():
+                    from nidaq_controller.mvbcm.stimuli.voltage import find_9264
+                    harm_device = find_9264()
+                    hn = '+'.join(
+                        f'H{n} {pct:g}%' for n, pct in harmonic_map.items()
+                    )
+                    harm_targets = []
+                    if run_iph_h:
+                        harm_targets.append("iph")
+                    if run_imtr_h:
+                        harm_targets.append("imtr")
+                    if harm_targets:
+                        add_log(
+                            f"MV BCM harmonic {'+'.join(harm_targets)} {hn} "
+                            f"of live peak_eng on {harm_device} ao0"
+                        )
+                        _stop_module_ao(di, mi)
+                        _stop_modules_by_product('9264')
+                        harm_rows = run_harmonic_test(
+                            board,
+                            targets=tuple(harm_targets),
+                            device=harm_device,
+                            settle=3.0,
+                            timeout=5.0,
+                            harmonics=harmonic_map,
+                            on_row=_on_row,
+                            should_stop=_should_stop,
+                        )
+                        rows.extend(harm_rows)
+
+                if run_di and not _should_stop():
+                    channels = default_trip_channels()
+                    prefer = (
+                        trip_device
+                        or device_name_from_channels(channels or {})
+                        or "Dev9"
+                    )
+                    trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
+                    dio = get_dio_controller(trip_di, trip_mi, trip_mod)
+                    add_log(
+                        f"MV BCM DI check USB2 wet Ch1/2/3/4/6 on "
+                        f"{trip_mod.name} ({di_cycles} cycle(s), "
+                        f"settle {DI_SETTLE_S:.0f}s)"
+                    )
+                    di_rows = run_di_check_test(
+                        board,
+                        device=trip_mod.name,
+                        module=trip_mod,
+                        channels=channels,
+                        settle=DI_SETTLE_S,
+                        timeout=5.0,
+                        cycles=di_cycles,
+                        on_row=_on_row,
+                        controller_factory=lambda _m: dio,
+                        cleanup=False,
+                        should_stop=_should_stop,
+                    )
+                    rows.extend(di_rows)
+
+                if run_fault and not _should_stop():
+                    channels = default_trip_channels()
+                    prefer = (
+                        trip_device
+                        or device_name_from_channels(channels or {})
+                        or "Dev9"
+                    )
+                    trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
+                    dio = get_dio_controller(trip_di, trip_mi, trip_mod)
+                    add_log(
+                        f"MV BCM fault trip/close on {trip_mod.name} "
+                        f"({fault_cycles} cycle(s), counter wait "
+                        f"{FAULT_EVENT_WAIT_S:.0f}s)"
+                    )
+                    fault_rows = run_fault_trip_close_test(
+                        board,
+                        device=trip_mod.name,
+                        module=trip_mod,
+                        channels=channels,
+                        timeout=30.0,
+                        cycles=fault_cycles,
+                        on_row=_on_row,
+                        controller_factory=lambda _m: dio,
+                        cleanup=False,
+                        should_stop=_should_stop,
+                    )
+                    rows.extend(fault_rows)
+
+                if trip_close and not _should_stop():
+                    # Same path as Apply trip: shared get_dio_controller +
+                    # apply_breaker_operation on the USB wet-DO module.
+                    channels = default_trip_channels()
+                    prefer = (
+                        trip_device
+                        or device_name_from_channels(channels or {})
+                        or "Dev9"
+                    )
+                    trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
+                    dio = get_dio_controller(trip_di, trip_mi, trip_mod)
+                    add_log(
+                        f"MV BCM trip/close via Apply-trip path on "
+                        f"{trip_mod.name} ({trip_close_cycles} cycle(s))"
+                    )
+                    add_log(
+                        f"MV BCM event wait {EVENT_SETTLE_S:.0f}s after trip/close"
+                    )
+                    breaker_rows = run_trip_close_test(
+                        board,
+                        device=trip_mod.name,
+                        module=trip_mod,
+                        channels=channels,
+                        settle=EVENT_SETTLE_S,
+                        timeout=5.0,
+                        cycles=trip_close_cycles,
+                        on_row=_on_row,
+                        controller_factory=lambda _m: dio,
+                        cleanup=False,
+                        should_stop=_should_stop,
+                    )
+                    rows.extend(breaker_rows)
+
+                if _should_stop():
+                    stopped = True
+                    raise MvbcmStopped('stopped by user')
+
+                append_results(DEFAULT_RESULTS, rows)
+                passed, failed = _mvbcm_counts(rows)
+                add_log(f"MV BCM run finished: {passed} pass, {failed} fail")
+            except Exception as exc:
+                from nidaq_controller.mvbcm.breaker_ops import MvbcmStopped as _Stopped
+                stopped = isinstance(exc, _Stopped) or _should_stop()
+                if stopped:
+                    try:
+                        _stop_module_ao(di, mi)
+                        _stop_modules_by_product('9264')
+                    except Exception:
+                        pass
+                    with _mvbcm_lock:
+                        kept = list(_mvbcm_state['rows'])
+                        _mvbcm_state['error'] = 'stopped by user'
+                        _mvbcm_state['stopped'] = True
+                    add_log(f"MV BCM run stopped ({len(kept)} result(s) kept)")
+                    if kept:
+                        try:
+                            from nidaq_controller.mvbcm.run_mvbcm import (
+                                append_results,
+                                DEFAULT_RESULTS,
+                            )
+                            append_results(DEFAULT_RESULTS, kept)
+                        except Exception:
+                            pass
+                else:
+                    add_log(f"MV BCM run failed: {exc}", 'ERROR')
+                    with _mvbcm_lock:
+                        _mvbcm_state['error'] = str(exc)
+            finally:
+                with _mvbcm_lock:
+                    _mvbcm_state['running'] = False
+                    _mvbcm_state['done'] = True
+                    if stopped:
+                        _mvbcm_state['stopped'] = True
+
+        threading.Thread(target=_worker, name='mvbcm-run', daemon=True).start()
+        return jsonify({
+            'started': True,
+            'board': board,
+            'device': device_name,
+            'analog': run_analog,
+            'ct': run_ct,
+            'harmonic': bool(run_iph_h or run_imtr_h),
+            'harmonic_h3_pct': harmonic_map.get(3, 0),
+            'harmonics': [
+                {'order': n, 'pct': pct} for n, pct in harmonic_map.items()
+            ],
+            'di_check': run_di,
+            'di_cycles': di_cycles if run_di else 0,
+            'fault_trip_close': run_fault,
+            'fault_cycles': fault_cycles if run_fault else 0,
+            'trip_close': trip_close,
+            'trip_close_cycles': trip_close_cycles if trip_close else 0,
+        })
+    except Exception as e:
+        with _mvbcm_lock:
+            if _mvbcm_state['running'] and not _mvbcm_state['rows']:
+                _mvbcm_state['running'] = False
+                _mvbcm_state['done'] = True
+                _mvbcm_state['error'] = str(e)
+        return _api_error('MV BCM run', e, di=di, mi=mi)
+
+
+def _launch_mvbcm_event(di, mi, board, device_name, label, runner_name):
+    """Background runner for Fault current and Close event. Not the main Run path."""
+    def _should_stop() -> bool:
+        return _mvbcm_stop.is_set()
+
+    def _worker():
+        rows = []
+        stopped = False
+        try:
+            repo_root = Path(__file__).resolve().parents[2]
+            if str(repo_root) not in sys.path:
+                sys.path.append(str(repo_root))
+            from nidaq_controller.mvbcm.breaker_ops import (
+                MvbcmStopped,
+                default_trip_channels,
+                device_name_from_channels,
+            )
+            from nidaq_controller.mvbcm.run_mvbcm import DEFAULT_RESULTS, append_results
+            from nidaq_controller.mvbcm.stimuli.voltage import find_9264
+            if runner_name == 'close':
+                from nidaq_controller.mvbcm.close_event import run_close_event as run
+            elif runner_name == 'emc':
+                from nidaq_controller.mvbcm.emc import run_emc as run
+            else:
+                from nidaq_controller.mvbcm.fault_current import run_fault_current as run
+
+            _stop_module_ao(di, mi)
+            _stop_modules_by_product('9264')
+            voltage_device = find_9264()
+            channels = default_trip_channels()
+            prefer = device_name_from_channels(channels or {}) or "Dev9"
+            trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
+            dio = get_dio_controller(trip_di, trip_mi, trip_mod)
+            add_log(f"MV BCM {label} on {device_name} -> {board}")
+
+            def _on_row(row):
+                with _mvbcm_lock:
+                    _mvbcm_state['rows'].append(row)
+
+            rows = run(
+                board,
+                voltage_device=voltage_device,
+                current_device=device_name,
+                channels=channels,
+                module=trip_mod,
+                controller_factory=lambda _m: dio,
+                timeout=5.0,
+                on_row=_on_row,
+                should_stop=_should_stop,
+            )
+            if _should_stop():
+                stopped = True
+                raise MvbcmStopped('stopped by user')
+            append_results(DEFAULT_RESULTS, rows)
+            passed, failed = _mvbcm_counts(rows)
+            add_log(f"MV BCM {label} finished: {passed} pass, {failed} fail")
+        except Exception as exc:
+            from nidaq_controller.mvbcm.breaker_ops import MvbcmStopped as _Stopped
+            stopped = isinstance(exc, _Stopped) or _should_stop()
+            if stopped:
+                try:
+                    _stop_module_ao(di, mi)
+                    _stop_modules_by_product('9264')
+                except Exception:
+                    pass
+                with _mvbcm_lock:
+                    kept = list(_mvbcm_state['rows'])
+                    _mvbcm_state['error'] = 'stopped by user'
+                    _mvbcm_state['stopped'] = True
+                add_log(f"MV BCM {label} stopped ({len(kept)} result(s) kept)")
+                if kept:
+                    try:
+                        from nidaq_controller.mvbcm.run_mvbcm import DEFAULT_RESULTS, append_results
+                        append_results(DEFAULT_RESULTS, kept)
+                    except Exception:
+                        pass
+            else:
+                add_log(f"MV BCM {label} failed: {exc}", 'ERROR')
+                with _mvbcm_lock:
+                    _mvbcm_state['error'] = str(exc)
+        finally:
+            with _mvbcm_lock:
+                _mvbcm_state['running'] = False
+                _mvbcm_state['done'] = True
+                if stopped:
+                    _mvbcm_state['stopped'] = True
+
+    threading.Thread(target=_worker, name=f'mvbcm-{label}', daemon=True).start()
+
+
+def _begin_mvbcm_event(data):
+    di = mi = None
+    di, mi, err = _require_indices(data)
+    if err:
+        return None, err
+    try:
+        board = _board_url(data.get('board', ''))
+    except ValueError as exc:
+        return None, (jsonify({'error': str(exc)}), 400)
+    _device, module, error = get_controller(di, mi)
+    if error:
+        return None, (jsonify({'error': error}), 400)
+    if '9266' not in (module.product_type or '').upper():
+        return None, (jsonify({'error': 'This test runs on an NI-9266'}), 400)
+    with _mvbcm_lock:
+        if _mvbcm_state['running']:
+            return None, (jsonify({'error': 'A test is already running'}), 409)
+        _mvbcm_stop.clear()
+        _mvbcm_state.update({
+            'running': True,
+            'done': False,
+            'stopped': False,
+            'error': '',
+            'rows': [],
+            'passed': 0,
+            'failed': 0,
+            'device_idx': di,
+            'module_idx': mi,
+            'board': board,
+            'device': module.name,
+        })
+    return (di, mi, board, module.name), None
+
+
+@app.route('/api/mvbcm/fault-current', methods=['POST'])
+def api_mvbcm_fault_current():
+    """API: Fault-current trip. Scores the stored event, not the main Run path."""
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        started, err = _begin_mvbcm_event(data)
+        if err:
+            return err
+        di, mi, board, device_name = started
+        _launch_mvbcm_event(di, mi, board, device_name, 'fault current', 'fault')
+        return jsonify({'started': True, 'fault_current': True, 'board': board, 'device': device_name})
+    except Exception as e:
+        with _mvbcm_lock:
+            if _mvbcm_state['running'] and not _mvbcm_state['rows']:
+                _mvbcm_state['running'] = False
+                _mvbcm_state['done'] = True
+                _mvbcm_state['error'] = str(e)
+        return _api_error('MV BCM fault current', e, di=di, mi=mi)
+
+
+@app.route('/api/mvbcm/close-event', methods=['POST'])
+def api_mvbcm_close_event():
+    """API: Close event. Scores rms_eng and the close event row."""
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        started, err = _begin_mvbcm_event(data)
+        if err:
+            return err
+        di, mi, board, device_name = started
+        _launch_mvbcm_event(di, mi, board, device_name, 'close event', 'close')
+        return jsonify({'started': True, 'close_event': True, 'board': board, 'device': device_name})
+    except Exception as e:
+        with _mvbcm_lock:
+            if _mvbcm_state['running'] and not _mvbcm_state['rows']:
+                _mvbcm_state['running'] = False
+                _mvbcm_state['done'] = True
+                _mvbcm_state['error'] = str(e)
+        return _api_error('MV BCM close event', e, di=di, mi=mi)
+
+
+@app.route('/api/mvbcm/emc', methods=['POST'])
+def api_mvbcm_emc():
+    """API: EMC hold. RMS every 5 s, event and counters after each command."""
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        started, err = _begin_mvbcm_event(data)
+        if err:
+            return err
+        di, mi, board, device_name = started
+        _launch_mvbcm_event(di, mi, board, device_name, 'emc', 'emc')
+        return jsonify({'started': True, 'emc': True, 'board': board, 'device': device_name})
+    except Exception as e:
+        with _mvbcm_lock:
+            if _mvbcm_state['running'] and not _mvbcm_state['rows']:
+                _mvbcm_state['running'] = False
+                _mvbcm_state['done'] = True
+                _mvbcm_state['error'] = str(e)
+        return _api_error('MV BCM emc', e, di=di, mi=mi)
+
+
 @app.route('/api/do/write', methods=['POST'])
 def api_do_write():
     """API: Set digital output to true or false."""
@@ -971,6 +1675,169 @@ def api_di_read():
         return jsonify({'state': state, 'success': True})
     except Exception as e:
         return _api_error('DI read', e, di=di, mi=mi, channel=channel)
+
+
+@app.route('/api/di/trip-waveform', methods=['POST'])
+def api_di_trip_waveform():
+    """API: Expected or captured 4-channel wet DI trip waveform."""
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        mode = (data.get('mode') or 'preview').strip().lower()
+        operation = (data.get('operation') or 'trip').strip().lower()
+        if operation not in ('trip', 'close'):
+            return jsonify({'error': 'operation must be trip or close'}), 400
+        if mode == 'apply':
+            di, mi, err = _require_indices(data)
+            if err:
+                return err
+            channels = data.get('channels') or {}
+            if not isinstance(channels, dict):
+                return jsonify({'error': 'channels must be an object'}), 400
+            device, module, error = get_controller(di, mi)
+            if error:
+                return jsonify({'error': error}), 400
+            controller = get_dio_controller(di, mi, module)
+            debounce = bool(data.get('debounce', False))
+            payload = controller.apply_breaker_operation(
+                channels, operation, debounce=debounce,
+            )
+            used = payload.get('channels_used') or {}
+            debounce_note = " with 1 ms debounce ×2" if debounce else ""
+            add_log(
+                f"{operation.upper()} APPLIED{debounce_note} on outputs: "
+                + ", ".join(f"{key}={line}" for key, line in used.items())
+            )
+            payload['applied'] = True
+            return jsonify(payload)
+
+        if mode == 'preview':
+            payload = build_close_waveform() if operation == 'close' else build_trip_waveform()
+            payload['applied'] = False
+            add_log(
+                f"{operation.capitalize()} plot only — outputs were NOT written"
+            )
+            return jsonify(payload)
+
+        if mode != 'capture':
+            return jsonify({'error': 'mode must be preview or capture'}), 400
+
+        di, mi, err = _require_indices(data)
+        if err:
+            return err
+        channels = data.get('channels') or {}
+        if not isinstance(channels, dict):
+            return jsonify({'error': 'channels must be an object'}), 400
+
+        device, module, error = get_controller(di, mi)
+        if error:
+            return jsonify({'error': error}), 400
+
+        arm_timeout_s = float(data.get('arm_timeout_s', 20.0))
+        controller = get_dio_controller(di, mi, module)
+        if operation == 'close':
+            payload = controller.capture_close_waveform(channels, arm_timeout_s=arm_timeout_s)
+        else:
+            payload = controller.capture_trip_waveform(channels, arm_timeout_s=arm_timeout_s)
+        timing = payload.get('timing') or {}
+        add_log(
+            f"{operation.capitalize()} waveform capture: "
+            f"pulse={timing.get('pulse_ms')} ms, "
+            f"travel={timing.get('travel_ms')} ms, "
+            f"rate={payload.get('sample_rate_hz')} Hz"
+        )
+        return jsonify(payload)
+    except (ValueError, TimeoutError, RuntimeError) as e:
+        add_log(f"Trip waveform failed: {e}", 'ERROR')
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        return _api_error('Trip waveform', e, di=di, mi=mi)
+
+
+def _operation_loop_controller():
+    """Resolve the DI controller for a loop start/stop/status call."""
+    if request.method == 'GET':
+        data = request.args
+    else:
+        data, err = _parse_json()
+        if err:
+            return None, None, None, err
+    if 'device_idx' not in data or 'module_idx' not in data:
+        return None, None, None, (jsonify({'error': 'device_idx and module_idx are required'}), 400)
+    try:
+        di = int(data['device_idx'])
+        mi = int(data['module_idx'])
+    except (TypeError, ValueError):
+        return None, None, None, (jsonify({'error': 'device_idx and module_idx must be integers'}), 400)
+    device, module, error = get_controller(di, mi)
+    if error:
+        return None, None, None, (jsonify({'error': error}), 400)
+    return di, mi, get_dio_controller(di, mi, module), data if request.method != 'GET' else None
+
+
+@app.route('/api/di/operation-loop', methods=['GET'])
+def api_operation_loop_status():
+    """API: Latest trip/close records and loop phase."""
+    try:
+        di, mi, controller, err = _operation_loop_controller()
+        if err:
+            return err
+        return jsonify(controller.operation_loop_status())
+    except Exception as e:
+        return _api_error('Operation loop status', e)
+
+
+@app.route('/api/di/operation-loop/start', methods=['POST'])
+def api_operation_loop_start():
+    """API: Loop trip then close, ``interval_s`` apart (default OPERATION_INTERVAL_S)."""
+    di = mi = None
+    try:
+        di, mi, controller, data = _operation_loop_controller()
+        if controller is None:
+            return data
+        channels = (data or {}).get('channels') or {}
+        if not isinstance(channels, dict):
+            return jsonify({'error': 'channels must be an object'}), 400
+        interval_s = float((data or {}).get('interval_s', OPERATION_INTERVAL_S))
+        if interval_s < 0:
+            return jsonify({'error': 'interval_s must be >= 0'}), 400
+        debounce_trip = bool((data or {}).get('debounce_trip', False))
+        debounce_close = bool((data or {}).get('debounce_close', False))
+        status = controller.start_operation_loop(
+            channels,
+            interval_s=interval_s,
+            debounce_trip=debounce_trip,
+            debounce_close=debounce_close,
+        )
+        extra = []
+        if debounce_trip:
+            extra.append('debounce trip')
+        if debounce_close:
+            extra.append('debounce close')
+        extra_s = f" ({', '.join(extra)})" if extra else ""
+        add_log(f"Trip/close loop started, {interval_s:.0f}s apart{extra_s}")
+        return jsonify(status)
+    except (ValueError, RuntimeError) as e:
+        add_log(f"Trip/close loop failed: {e}", 'ERROR')
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        return _api_error('Operation loop start', e, di=di, mi=mi)
+
+
+@app.route('/api/di/operation-loop/stop', methods=['POST'])
+def api_operation_loop_stop():
+    """API: Stop the trip/close loop."""
+    try:
+        di, mi, controller, data = _operation_loop_controller()
+        if controller is None:
+            return data
+        status = controller.stop_operation_loop()
+        add_log("Trip/close loop stopped")
+        return jsonify(status)
+    except Exception as e:
+        return _api_error('Operation loop stop', e)
 
 
 @app.route('/api/do/write-module', methods=['POST'])

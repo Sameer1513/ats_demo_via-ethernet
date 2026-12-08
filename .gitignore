@@ -1,0 +1,11 @@
+nidaq_controller/core/__pycache__/*
+*.pyc
+*.pyo
+*.pyd
+*.pyw
+*.pyz
+*.pywz
+*.pyzw
+*.pyzwz
+nidaq_controller/logs/ats_test_system.log
+nidaq_controller/~$MV BCM Test Format - Stepwise_APD.xlsx

@@ -129,6 +129,23 @@ class DigitalIOController:
         self._port_do_tasks: Dict[str, str] = {}
         self._port_line_states: Dict[str, List[bool]] = {}
         self._last_failed_ports: List[int] = []
+        self._waveform_lock = threading.Lock()
+        self._op_state_lock = threading.Lock()
+        self._op_loop_stop: Optional[threading.Event] = None
+        self._op_loop_thread: Optional[threading.Thread] = None
+        self._op_state: Dict[str, Any] = {
+            "running": False,
+            "phase": "idle",
+            "cycle": 0,
+            "interval_s": 30.0,
+            "next_operation": None,
+            "wait_until": None,
+            "trip_seq": 0,
+            "close_seq": 0,
+            "trip": None,
+            "close": None,
+            "error": None,
+        }
 
         # Parse digital channel information
         self._di_channels: List[DigitalChannelInfo] = []
@@ -905,12 +922,372 @@ class DigitalIOController:
             log.error("Failed to stop counter output: %s", e)
             return False
 
+    def capture_trip_waveform(self,
+                               channels: Dict[str, str],
+                               arm_timeout_s: float = 20.0) -> Dict[str, Any]:
+        """Sample four wet DI lines through one trip event."""
+        from daq_io.di_waveform import acquire_trip_waveform
+        return self._capture_one(acquire_trip_waveform, channels, arm_timeout_s)
+
+    def capture_close_waveform(self,
+                                channels: Dict[str, str],
+                                arm_timeout_s: float = 20.0) -> Dict[str, Any]:
+        """Sample four wet DI lines through one close event."""
+        from daq_io.di_waveform import acquire_close_waveform
+        return self._capture_one(acquire_close_waveform, channels, arm_timeout_s)
+
+    def _capture_one(self, acquire, channels: Dict[str, str], arm_timeout_s: float) -> Dict[str, Any]:
+        if not self._waveform_lock.acquire(blocking=False):
+            raise RuntimeError("Trip/close capture already running")
+        try:
+            self._release_di_task()
+            return acquire(channels, arm_timeout_s=arm_timeout_s)
+        finally:
+            self._waveform_lock.release()
+
+    def _release_di_task(self) -> None:
+        self.stop_digital_monitoring()
+        with self._lock:
+            if self._di_task:
+                self.task_manager.clear_task(self._di_task)
+                self._di_task = None
+
+    def start_operation_loop(self,
+                              channels: Dict[str, str],
+                              interval_s: float = 30.0,
+                              debounce_trip: bool = False,
+                              debounce_close: bool = False) -> Dict[str, Any]:
+        """
+        Alternate trip and close captures. After each record, wait
+        interval_s before arming the other operation.
+        """
+        if self._op_loop_thread and self._op_loop_thread.is_alive():
+            return self.operation_loop_status()
+        if not self._waveform_lock.acquire(blocking=False):
+            raise RuntimeError("Trip/close capture already running")
+
+        stop = threading.Event()
+        self._op_loop_stop = stop
+        with self._op_state_lock:
+            self._op_state = {
+                "running": True,
+                "phase": "arm-trip",
+                "cycle": 0,
+                "interval_s": float(interval_s),
+                "next_operation": "trip",
+                "wait_until": None,
+                "trip_seq": 0,
+                "close_seq": 0,
+                "trip": None,
+                "close": None,
+                "error": None,
+            }
+        thread = threading.Thread(
+            target=self._operation_loop_main,
+            args=(
+                dict(channels), float(interval_s), stop,
+                bool(debounce_trip), bool(debounce_close),
+            ),
+            name=f"op-loop-{self.device_name}",
+            daemon=True,
+        )
+        self._op_loop_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            self._waveform_lock.release()
+            with self._op_state_lock:
+                self._op_state["running"] = False
+                self._op_state["phase"] = "idle"
+            raise
+        return self.operation_loop_status()
+
+    def stop_operation_loop(self) -> Dict[str, Any]:
+        """Stop the trip/close loop. Returns the latest status."""
+        stop = self._op_loop_stop
+        thread = self._op_loop_thread
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        return self.operation_loop_status()
+
+    def operation_loop_status(self) -> Dict[str, Any]:
+        """Snapshot of the loop, including the latest trip and close records."""
+        with self._op_state_lock:
+            state = dict(self._op_state)
+        wait_until = state.get("wait_until")
+        remaining = 0.0
+        if state.get("running") and wait_until:
+            remaining = max(0.0, float(wait_until) - time.time())
+        state["wait_remaining_s"] = round(remaining, 1)
+        state.pop("wait_until", None)
+        return state
+
+    def apply_breaker_operation(self,
+                                 channels: Dict[str, str],
+                                 operation: str,
+                                 debounce: bool = False) -> Dict[str, Any]:
+        """Drive one trip or close on the four output lines. Not a plot-only preview."""
+        if self._op_loop_thread and self._op_loop_thread.is_alive():
+            raise RuntimeError("Stop the loop before applying a single trip or close")
+        if not self._waveform_lock.acquire(blocking=False):
+            raise RuntimeError("Trip/close already running")
+        try:
+            return self.play_breaker_operation(
+                channels, operation, threading.Event(), debounce=debounce,
+            )
+        finally:
+            self._waveform_lock.release()
+
+    def play_breaker_operation(self,
+                                channels: Dict[str, str],
+                                operation: str,
+                                stop: threading.Event,
+                                *,
+                                debounce: bool = False) -> Dict[str, Any]:
+        """
+        Drive the wet DO lines through one trip or close.
+
+        If ``debounce``, after the 200 ms settle pulse the coil(s) 1 ms
+        high/low twice (trip + backup together; close coil only), then the
+        10 ms pulse. 52A/52B are not touched during the bounces.
+
+        Trip: 52A starts high, trip coil pulses 10 ms, 52A drops with that
+        falling edge, 52B rises 100 ms later, close coil stays low.
+        If ``backup_trip_coil`` is in ``channels``, it pulses with the trip coil.
+        Close is the mirror. Raises if a line will not write.
+        """
+        from constants import (
+            COIL_DEBOUNCE_PULSES,
+            COIL_DEBOUNCE_S,
+            TRIP_OPENING_TRAVEL_S,
+            TRIP_POST_TRIGGER_S,
+            TRIP_PRE_TRIGGER_S,
+            TRIP_PULSE_S,
+        )
+        from core.task_manager import normalize_physical_channel
+        from daq_io.di_waveform import (
+            CHANNEL_KEYS,
+            OPERATIONS,
+            OperationStopped,
+            build_close_waveform,
+            build_trip_waveform,
+        )
+
+        op = OPERATIONS[operation]
+        backup_key = "backup_trip_coil"
+        has_backup = bool((channels.get(backup_key) or "").strip())
+        active_keys = [
+            key for key in CHANNEL_KEYS
+            if key != backup_key or has_backup
+        ]
+        resolved = {}
+        for key in active_keys:
+            raw = channels.get(key)
+            if not (raw or "").strip():
+                continue
+            resolved[key] = self._match_do_channel(raw, normalize_physical_channel)
+
+        pulse = CHANNEL_KEYS[int(op["pulse_index"])]
+        fall = CHANNEL_KEYS[int(op["fall_index"])]
+        rise = CHANNEL_KEYS[int(op["rise_index"])]
+        levels = {key: False for key in active_keys}
+        coil_keys = [pulse]
+        if operation == "trip" and has_backup:
+            coil_keys.append(backup_key)
+
+        def _fail_msg(channel: str) -> str:
+            detail = (self.task_manager.get_last_error() or "").strip()
+            ports = self.get_last_failed_ports()
+            msg = detail or f"Failed to write {channel}"
+            if ports:
+                msg += f". Set port {ports} to Output in NI MAX"
+            return msg
+
+        def apply(keys=None) -> None:
+            """Write only ``keys`` (default: all). Avoids mid-pulse port glitches.
+
+            Trip and close share USB-6509 port2. Rewriting close while trip is
+            high (fresh write_do_line per line) intermittently glitches trip
+            into a second edge — seen as double trip_total over long loops.
+            """
+            if stop.is_set():
+                raise OperationStopped()
+            for key in (keys if keys is not None else active_keys):
+                if key not in resolved or key not in levels:
+                    continue
+                channel = resolved[key]
+                if self.set_output_line(channel, bool(levels[key])):
+                    continue
+                raise RuntimeError(_fail_msg(channel))
+
+        def hold(seconds: float) -> None:
+            if stop.wait(seconds):
+                raise OperationStopped()
+
+        # Initial contacts only (includes close low once — not again mid-pulse).
+        levels[fall] = True
+        apply()
+        hold(TRIP_PRE_TRIGGER_S)
+        if debounce:
+            for _ in range(COIL_DEBOUNCE_PULSES):
+                for key in coil_keys:
+                    levels[key] = True
+                apply(coil_keys)
+                hold(COIL_DEBOUNCE_S)
+                for key in coil_keys:
+                    levels[key] = False
+                apply(coil_keys)
+                hold(COIL_DEBOUNCE_S)
+        levels[pulse] = True
+        if operation == "trip" and has_backup:
+            levels[backup_key] = True
+        # Pulse rise: coils only — do not touch close on the same port.
+        apply(coil_keys)
+        hold(TRIP_PULSE_S)
+        levels[pulse] = False
+        if has_backup and backup_key in levels:
+            levels[backup_key] = False
+        levels[fall] = False
+        # Pulse fall + contact fall; still leave close/rise alone.
+        fall_keys = list(coil_keys)
+        if fall not in fall_keys:
+            fall_keys.append(fall)
+        apply(fall_keys)
+        hold(TRIP_OPENING_TRAVEL_S)
+        levels[rise] = True
+        apply([rise])
+        hold(TRIP_POST_TRIGGER_S)
+
+        record = build_close_waveform() if operation == "close" else build_trip_waveform()
+        if not has_backup and isinstance(record.get("channels"), list):
+            record["channels"] = [
+                ch for ch in record["channels"]
+                if ch.get("key") != backup_key and ch.get("name") != backup_key
+            ]
+        record["mode"] = "driven"
+        record["channels_used"] = resolved
+        record["debounce"] = bool(debounce)
+        return record
+
+    def _match_do_channel(self, raw: Optional[str], normalize) -> str:
+        name = normalize(raw)
+        known = [ch.name for ch in self._do_channels]
+        if not name:
+            raise ValueError("Missing digital output line")
+        if name in known:
+            return name
+        tail = "/".join(name.lower().split("/")[-2:])
+        for ch in known:
+            if ch.lower().endswith(tail):
+                return ch
+        raise ValueError(f"Not a digital output on {self.device_name}: {name}")
+
+    def _operation_loop_main(self,
+                              channels: Dict[str, str],
+                              interval_s: float,
+                              stop: threading.Event,
+                              debounce_trip: bool = False,
+                              debounce_close: bool = False) -> None:
+        cycle = 0
+        try:
+            from daq_io.di_waveform import (
+                OperationStopped,
+                acquire_close_waveform,
+                acquire_trip_waveform,
+            )
+            drive = self.has_digital_output()
+            while not stop.is_set():
+                cycle += 1
+                self._set_op_phase(
+                    "drive-trip" if drive else "arm-trip", cycle, next_operation="trip"
+                )
+                try:
+                    if drive:
+                        record = self.play_breaker_operation(
+                            channels, "trip", stop, debounce=debounce_trip,
+                        )
+                    else:
+                        self._release_di_task()
+                        record = acquire_trip_waveform(channels, stop_event=stop)
+                    self._store_op_record("trip", record)
+                except OperationStopped:
+                    break
+                except Exception as exc:
+                    self._set_op_error(str(exc))
+                    log.error("Trip operation failed: %s", exc)
+                if not self._wait_operation_gap(stop, interval_s, "close", cycle):
+                    break
+
+                self._set_op_phase(
+                    "drive-close" if drive else "arm-close", cycle, next_operation="close"
+                )
+                try:
+                    if drive:
+                        record = self.play_breaker_operation(
+                            channels, "close", stop, debounce=debounce_close,
+                        )
+                    else:
+                        self._release_di_task()
+                        record = acquire_close_waveform(channels, stop_event=stop)
+                    self._store_op_record("close", record)
+                except OperationStopped:
+                    break
+                except Exception as exc:
+                    self._set_op_error(str(exc))
+                    log.error("Close operation failed: %s", exc)
+                if not self._wait_operation_gap(stop, interval_s, "trip", cycle):
+                    break
+        finally:
+            with self._op_state_lock:
+                self._op_state["running"] = False
+                self._op_state["phase"] = "idle"
+                self._op_state["wait_until"] = None
+                self._op_state["next_operation"] = None
+            self._waveform_lock.release()
+            log.info("Trip/close loop stopped on %s", self.device_name)
+
+    def _wait_operation_gap(self,
+                             stop: threading.Event,
+                             interval_s: float,
+                             next_operation: str,
+                             cycle: int) -> bool:
+        """Wait interval_s. False if the loop was stopped during the wait."""
+        with self._op_state_lock:
+            self._op_state["phase"] = "wait"
+            self._op_state["cycle"] = cycle
+            self._op_state["next_operation"] = next_operation
+            self._op_state["wait_until"] = time.time() + interval_s
+        stopped = stop.wait(interval_s)
+        return not stopped
+
+    def _set_op_phase(self, phase: str, cycle: int, next_operation: str) -> None:
+        with self._op_state_lock:
+            self._op_state["running"] = True
+            self._op_state["phase"] = phase
+            self._op_state["cycle"] = cycle
+            self._op_state["next_operation"] = next_operation
+            self._op_state["wait_until"] = None
+            self._op_state["error"] = None
+
+    def _store_op_record(self, operation: str, record: Dict[str, Any]) -> None:
+        with self._op_state_lock:
+            self._op_state[operation] = record
+            self._op_state[f"{operation}_seq"] = int(self._op_state.get(f"{operation}_seq", 0)) + 1
+            self._op_state["error"] = None
+
+    def _set_op_error(self, message: str) -> None:
+        with self._op_state_lock:
+            self._op_state["error"] = message
+
     def cleanup(self) -> None:
         """Clean up all resources."""
         self.reset_io_state()
 
     def reset_io_state(self) -> None:
         """Release held DO/DI tasks and cached line state."""
+        self.stop_operation_loop()
         self.stop_digital_monitoring()
 
         # Clear digital tasks
