@@ -308,6 +308,92 @@ class AnalogOutputController:
 
         return task_name
 
+    def start_dc_output_multi(
+        self,
+        channels: List[str],
+        values: List[float],
+        output_mode: OutputMode = OutputMode.VOLTAGE,
+        voltage_min: float = -10.0,
+        voltage_max: float = 10.0,
+        current_min: float = 0.0,
+        current_max: float = 0.02,
+    ) -> Optional[str]:
+        """Start simultaneous DC outputs on multiple channels in one task."""
+        if not channels or len(channels) != len(values):
+            log.error("Multi-channel DC output requires one value per channel")
+            return None
+
+        resolved_channels = []
+        for channel in channels:
+            resolved = self._resolve_channel(channel)
+            if resolved is None:
+                log.error("Invalid AO channel: %s", channel)
+                return None
+            if resolved in resolved_channels:
+                log.error("Duplicate AO channel: %s", channel)
+                return None
+            resolved_channels.append(resolved)
+
+        is_current = output_mode == OutputMode.CURRENT
+        low, high = (current_min, current_max) if is_current else (voltage_min, voltage_max)
+        try:
+            output_values = np.asarray(values, dtype=float)
+        except (TypeError, ValueError):
+            log.error("Multi-channel DC output values must be numeric")
+            return None
+        if output_values.ndim != 1 or output_values.size != len(resolved_channels):
+            log.error("Multi-channel DC output values must be one-dimensional")
+            return None
+        if not np.all(np.isfinite(output_values)):
+            log.error("Multi-channel DC output values must be finite")
+            return None
+        if np.any(output_values < low) or np.any(output_values > high):
+            log.error(
+                "Multi-channel DC output values must be within [%.4f, %.4f]",
+                low,
+                high,
+            )
+            return None
+
+        task_name = self.task_manager.create_ao_task(
+            device_name=self.device_name,
+            channels=resolved_channels,
+            voltage_range=(voltage_min, voltage_max),
+            output_mode='current' if is_current else 'voltage',
+            current_range=(current_min, current_max),
+        )
+        if task_name is None:
+            return None
+
+        config = OutputConfig(
+            channel=resolved_channels[0],
+            signal_type=SignalType.DC,
+            output_mode=output_mode,
+            measurement_mode=MeasurementMode.DC,
+            waveform=WaveformType.CONSTANT,
+            amplitude=float(output_values[0]),
+            voltage_min=voltage_min,
+            voltage_max=voltage_max,
+        )
+        with self._lock:
+            self._active_outputs[task_name] = config
+
+        data = output_values.reshape(len(resolved_channels), 1)
+        if not self.task_manager.write_analog(task_name, data, auto_start=True):
+            log.error("Failed to write multi-channel DC output to %s", resolved_channels)
+            self.task_manager.clear_task(task_name)
+            with self._lock:
+                self._active_outputs.pop(task_name, None)
+            return None
+
+        log.info(
+            "Started simultaneous DC output: channels=%s values=%s %s",
+            resolved_channels,
+            output_values.tolist(),
+            'A' if is_current else 'V',
+        )
+        return task_name
+
     def start_ac_output(self,
                          channel: str,
                          waveform: WaveformType = WaveformType.SINE,

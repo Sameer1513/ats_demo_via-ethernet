@@ -1756,6 +1756,48 @@
                 <div class="trip-wave-meta" id="mvbcm_status_${di}_${mi}">Idle</div>
                 <div class="mvbcm-log" id="mvbcm_log_${di}_${mi}"></div>
             </div>` : '';
+            const offsetCalibration = unit === 'mA' ? `
+            <div class="mvbcm-panel">
+                <div class="dio-module-toolbar" style="display:block;">
+                    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                        <strong style="color:#00d4ff;">Automatic MV BCM calibration</strong>
+                        <label style="font-size:12px;color:#aaa;">Board IP
+                            <input id="mvbcm_offset_ip_${di}_${mi}" value="${escAttr(savedIp)}"
+                                placeholder="192.168.1.50" style="width:160px;margin-left:6px;">
+                        </label>
+                        <button class="btn-warning btn-sm" id="mvbcm_offset_start_${di}_${mi}"
+                            onclick="startMvbcmOffsetCalibration(${di},${mi})">Start Automatic Calibration</button>
+                        <span id="mvbcm_offset_status_${di}_${mi}" class="trip-wave-meta" aria-live="polite">Idle</span>
+                    </div>
+                    <div class="trip-wave-meta">
+                        <span>Signals: TC1 (CH1), TC2 (CH2), CC (CH3), IMTR (CH5)</span>
+                        <span>Then IPH (CH4): NI-9264 AO0: 0 Vrms offset; 0 mV/0 Vrms, 83.25/0.91575, 166.5/1.8315, 249.75/2.74725, 333/3.663 (nominal mV/output Vrms)</span>
+                    </div>
+                    <div class="trip-wave-meta">
+                        <span id="mvbcm_offset_signals_${di}_${mi}">ATS signal selection: Waiting</span>
+                        <span id="mvbcm_offset_page_${di}_${mi}">MV BCM API: Waiting</span>
+                        <span id="mvbcm_offset_outputs_${di}_${mi}">Output application: Waiting</span>
+                        <span id="mvbcm_offset_settling_${di}_${mi}">Settling: Waiting</span>
+                        <span id="mvbcm_offset_capture_${di}_${mi}">ADC capture: Waiting</span>
+                        <span id="mvbcm_point_status_${di}_${mi}">Reference points: Waiting</span>
+                        <span id="mvbcm_apply_status_${di}_${mi}">Calibration apply: Waiting</span>
+                    </div>
+                    <table class="mapping-table">
+                        <thead><tr><th>Signal</th><th>Hardware</th><th>Captured offset (Vadc)</th></tr></thead>
+                        <tbody id="mvbcm_offset_values_${di}_${mi}">
+                            <tr><td colspan="3">No offsets captured</td></tr>
+                        </tbody>
+                    </table>
+                    <table class="mapping-table">
+                        <thead><tr><th>Reference</th><th>Signal</th><th>Hardware</th><th>Measured (Vadc)</th></tr></thead>
+                        <tbody id="mvbcm_point_values_${di}_${mi}">
+                            <tr><td colspan="4">No measured points captured</td></tr>
+                        </tbody>
+                    </table>
+                    <div class="trip-wave-warn">ATS communicates directly with the MV BCM APIs. It does not manipulate the Factory Calibration page's local checkboxes or draft; use Load from board there to view saved values after a successful apply. ATS captures offsets and five points for TC1/TC2/CC/IMTR, then IPH, applies the calibration, and verifies it by reading the board calibration back.</div>
+                    <div class="trip-wave-warn">After completion, NI-9266 outputs remain at 20 mA and NI-9264 AO0 remains at 3.663 Vrms.</div>
+                </div>
+            </div>` : '';
             return `
             <div class="dio-module-toolbar" id="ao_toolbar_${di}_${mi}">
                 <span style="color:#00d4ff;font-size:13px;">Analog Output (${count} ch) · ${unit}</span>
@@ -1801,6 +1843,7 @@
                 </div>
             </div>
             </div>
+            ${offsetCalibration}
             ${mvbcm}`;
         }
 
@@ -2352,6 +2395,152 @@
             if (faultCheck) parts.push(`fault trip/close ×${faultCycles}`);
             if (tripClose) parts.push(`trip/close ×${cycles}`);
             return parts.length ? parts.join(' + ') : 'nothing selected';
+        }
+
+        function paintMvbcmOffsetCalibration(di, mi, data) {
+            const statusEl = document.getElementById(`mvbcm_offset_status_${di}_${mi}`);
+            const startBtn = document.getElementById(`mvbcm_offset_start_${di}_${mi}`);
+            const signalsEl = document.getElementById(`mvbcm_offset_signals_${di}_${mi}`);
+            const pageEl = document.getElementById(`mvbcm_offset_page_${di}_${mi}`);
+            const outputsEl = document.getElementById(`mvbcm_offset_outputs_${di}_${mi}`);
+            const settlingEl = document.getElementById(`mvbcm_offset_settling_${di}_${mi}`);
+            const captureEl = document.getElementById(`mvbcm_offset_capture_${di}_${mi}`);
+            const valuesEl = document.getElementById(`mvbcm_offset_values_${di}_${mi}`);
+            const pointStatusEl = document.getElementById(`mvbcm_point_status_${di}_${mi}`);
+            const applyStatusEl = document.getElementById(`mvbcm_apply_status_${di}_${mi}`);
+            const pointValuesEl = document.getElementById(`mvbcm_point_values_${di}_${mi}`);
+            if (!statusEl) return;
+
+            startBtn.disabled = !!data.running;
+            signalsEl.textContent = `Signal selection: ${data.signal_status || 'Waiting'}`;
+            pageEl.textContent = `MV BCM API: ${data.board_api_status || 'Waiting'}`;
+            outputsEl.textContent = `Output application: ${data.output_status || 'Waiting'}`;
+            const remaining = Number(data.settling_remaining_s);
+            settlingEl.textContent = [
+                'settling',
+                'settling_reference',
+                'settling_iph_offset',
+                'settling_iph_reference',
+            ].includes(data.stage)
+                && Number.isFinite(remaining)
+                ? `Settling: ${remaining.toFixed(1)} s remaining`
+                : `Settling: ${data.settling_status || 'Waiting'}`;
+            captureEl.textContent = `ADC capture: ${data.capture_status || 'Waiting'}`;
+            pointStatusEl.textContent = `Reference points: ${data.point_status || 'Waiting'}`;
+            applyStatusEl.textContent = `Calibration apply: ${data.calibration_apply_status || 'Waiting'}`;
+
+            if (data.error) {
+                statusEl.textContent = `Failed: ${data.error}`;
+            } else if (data.stage === 'complete') {
+                statusEl.textContent = 'Automatic current-loop and IPH calibration complete';
+            } else if (data.running) {
+                statusEl.textContent = `Running: ${data.stage.replace(/_/g, ' ')}`;
+            } else if (data.done) {
+                statusEl.textContent = 'Idle';
+            }
+
+            while (valuesEl.firstChild) valuesEl.removeChild(valuesEl.firstChild);
+            const offsets = Array.isArray(data.offsets) ? data.offsets : [];
+            if (!offsets.length) {
+                const row = document.createElement('tr');
+                const cell = document.createElement('td');
+                cell.colSpan = 3;
+                cell.textContent = data.error || 'No offsets captured';
+                row.appendChild(cell);
+                valuesEl.appendChild(row);
+            } else {
+                for (const offset of offsets) {
+                    const row = document.createElement('tr');
+                    for (const value of [
+                        String(offset.signal || '').toUpperCase(),
+                        `CH${offset.channel_id}`,
+                        Number(offset.offset_v).toFixed(6),
+                    ]) {
+                        const cell = document.createElement('td');
+                        cell.textContent = value;
+                        row.appendChild(cell);
+                    }
+                    valuesEl.appendChild(row);
+                }
+            }
+            while (pointValuesEl.firstChild) pointValuesEl.removeChild(pointValuesEl.firstChild);
+            const points = Array.isArray(data.point_measurements) ? data.point_measurements : [];
+            if (!points.length) {
+                const row = document.createElement('tr');
+                const cell = document.createElement('td');
+                cell.colSpan = 4;
+                cell.textContent = 'No measured points captured';
+                row.appendChild(cell);
+                pointValuesEl.appendChild(row);
+                return;
+            }
+            for (const point of points) {
+                for (const measurement of point.measurements || []) {
+                    const row = document.createElement('tr');
+                    const reference = point.reference_mv !== undefined
+                        ? `${Number(point.reference_mv).toFixed(2)} mV`
+                        : `${Number(point.reference_ma).toFixed(0)} mA`;
+                    for (const value of [
+                        reference,
+                        String(measurement.signal || '').toUpperCase(),
+                        `CH${measurement.channel_id}`,
+                        Number(measurement.measured_v).toFixed(6),
+                    ]) {
+                        const cell = document.createElement('td');
+                        cell.textContent = value;
+                        row.appendChild(cell);
+                    }
+                    pointValuesEl.appendChild(row);
+                }
+            }
+        }
+
+        async function pollMvbcmOffsetCalibration(di, mi) {
+            const data = await apiCall(
+                '/api/mvbcm/offset-calibration/status', 'GET', null, 8000, true
+            );
+            if (!data) {
+                const statusEl = document.getElementById(`mvbcm_offset_status_${di}_${mi}`);
+                if (statusEl) statusEl.textContent = 'Status unavailable; retrying';
+                setTimeout(() => pollMvbcmOffsetCalibration(di, mi), 1000);
+                return;
+            }
+            paintMvbcmOffsetCalibration(di, mi, data);
+            if (data.running) {
+                setTimeout(() => pollMvbcmOffsetCalibration(di, mi), 400);
+            } else if (data.done && data.error) {
+                showToast(data.error, 'error');
+            } else if (data.done && data.stage === 'complete') {
+                showToast('Automatic calibration completed');
+            }
+        }
+
+        async function startMvbcmOffsetCalibration(di, mi) {
+            const board = (
+                document.getElementById(`mvbcm_offset_ip_${di}_${mi}`)?.value || ''
+            ).trim();
+            if (!board) {
+                showToast('Enter the board IP', 'error');
+                return;
+            }
+            localStorage.setItem('mvbcm_board_ip', board);
+            const mvbcmIp = document.getElementById(`mvbcm_ip_${di}_${mi}`);
+            if (mvbcmIp) mvbcmIp.value = board;
+            const startBtn = document.getElementById(`mvbcm_offset_start_${di}_${mi}`);
+            const statusEl = document.getElementById(`mvbcm_offset_status_${di}_${mi}`);
+            startBtn.disabled = true;
+            statusEl.textContent = 'Starting automatic calibration…';
+            const started = await apiCall('/api/mvbcm/offset-calibration', 'POST', {
+                device_idx: di,
+                module_idx: mi,
+                board,
+            }, 15000);
+            if (!started) {
+                startBtn.disabled = false;
+                statusEl.textContent = 'Failed to start automatic calibration';
+                return;
+            }
+            pollMvbcmOffsetCalibration(di, mi);
         }
 
         async function runMvbcm(di, mi) {
