@@ -69,6 +69,16 @@ _ao_locks_guard = threading.Lock()
 _dio_controllers: dict = {}
 _mvbcm_lock = threading.Lock()
 _mvbcm_stop = threading.Event()
+_live_check_lock = threading.Lock()
+_live_check_stop = threading.Event()
+_live_check_state = {
+    'running': False,
+    'done': False,
+    'stopped': False,
+    'error': '',
+    'rows': [],
+    'board': '',
+}
 _mvbcm_state = {
     'running': False,
     'done': False,
@@ -963,7 +973,8 @@ def _stop_modules_by_product(token: str) -> None:
 
 def _mvbcm_counts(rows: list) -> tuple:
     passed = sum(1 for row in rows if row.get('result') == 'PASS')
-    return passed, len(rows) - passed
+    failed = sum(1 for row in rows if row.get('result') == 'FAIL')
+    return passed, failed
 
 
 @app.route('/api/mvbcm/status')
@@ -1404,33 +1415,49 @@ def _launch_mvbcm_event(di, mi, board, device_name, label, runner_name):
                 from nidaq_controller.mvbcm.close_event import run_close_event as run
             elif runner_name == 'emc':
                 from nidaq_controller.mvbcm.emc import run_emc as run
+            elif runner_name == 'motor':
+                from nidaq_controller.mvbcm.motor_run import run_motor_run as run
+            elif runner_name == 'fault_no_trip':
+                from nidaq_controller.mvbcm.fault_current import (
+                    run_fault_current_without_trip as run,
+                )
             else:
                 from nidaq_controller.mvbcm.fault_current import run_fault_current as run
 
             _stop_module_ao(di, mi)
             _stop_modules_by_product('9264')
             voltage_device = find_9264()
-            channels = default_trip_channels()
-            prefer = device_name_from_channels(channels or {}) or "Dev9"
-            trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
-            dio = get_dio_controller(trip_di, trip_mi, trip_mod)
+            if runner_name != 'fault_no_trip':
+                channels = default_trip_channels()
+                prefer = device_name_from_channels(channels or {}) or "Dev9"
+                trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
+                dio = get_dio_controller(trip_di, trip_mi, trip_mod)
             add_log(f"MV BCM {label} on {device_name} -> {board}")
 
             def _on_row(row):
                 with _mvbcm_lock:
                     _mvbcm_state['rows'].append(row)
 
-            rows = run(
-                board,
-                voltage_device=voltage_device,
-                current_device=device_name,
-                channels=channels,
-                module=trip_mod,
-                controller_factory=lambda _m: dio,
-                timeout=5.0,
-                on_row=_on_row,
-                should_stop=_should_stop,
-            )
+            if runner_name == 'fault_no_trip':
+                rows = run(
+                    board,
+                    voltage_device=voltage_device,
+                    timeout=5.0,
+                    on_row=_on_row,
+                    should_stop=_should_stop,
+                )
+            else:
+                rows = run(
+                    board,
+                    voltage_device=voltage_device,
+                    current_device=device_name,
+                    channels=channels,
+                    module=trip_mod,
+                    controller_factory=lambda _m: dio,
+                    timeout=5.0,
+                    on_row=_on_row,
+                    should_stop=_should_stop,
+                )
             if _should_stop():
                 stopped = True
                 raise MvbcmStopped('stopped by user')
@@ -1528,6 +1555,36 @@ def api_mvbcm_fault_current():
         return _api_error('MV BCM fault current', e, di=di, mi=mi)
 
 
+@app.route('/api/mvbcm/fault-current-no-trip', methods=['POST'])
+def api_mvbcm_fault_current_no_trip():
+    """API: Play fault-current levels without operating the breaker."""
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        started, err = _begin_mvbcm_event(data)
+        if err:
+            return err
+        di, mi, board, device_name = started
+        _launch_mvbcm_event(
+            di, mi, board, device_name, 'fault current (without trip)', 'fault_no_trip',
+        )
+        return jsonify({
+            'started': True,
+            'fault_current_without_trip': True,
+            'board': board,
+            'device': device_name,
+        })
+    except Exception as e:
+        with _mvbcm_lock:
+            if _mvbcm_state['running'] and not _mvbcm_state['rows']:
+                _mvbcm_state['running'] = False
+                _mvbcm_state['done'] = True
+                _mvbcm_state['error'] = str(e)
+        return _api_error('MV BCM fault current without trip', e, di=di, mi=mi)
+
+
 @app.route('/api/mvbcm/close-event', methods=['POST'])
 def api_mvbcm_close_event():
     """API: Close event. Scores rms_eng and the close event row."""
@@ -1572,6 +1629,29 @@ def api_mvbcm_emc():
                 _mvbcm_state['done'] = True
                 _mvbcm_state['error'] = str(e)
         return _api_error('MV BCM emc', e, di=di, mi=mi)
+
+
+@app.route('/api/mvbcm/motor-run', methods=['POST'])
+def api_mvbcm_motor_run():
+    """API: MTR-05 motor run time. Not the main Run path."""
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        started, err = _begin_mvbcm_event(data)
+        if err:
+            return err
+        di, mi, board, device_name = started
+        _launch_mvbcm_event(di, mi, board, device_name, 'motor run', 'motor')
+        return jsonify({'started': True, 'motor_run': True, 'board': board, 'device': device_name})
+    except Exception as e:
+        with _mvbcm_lock:
+            if _mvbcm_state['running'] and not _mvbcm_state['rows']:
+                _mvbcm_state['running'] = False
+                _mvbcm_state['done'] = True
+                _mvbcm_state['error'] = str(e)
+        return _api_error('MV BCM motor run', e, di=di, mi=mi)
 
 
 @app.route('/api/do/write', methods=['POST'])
@@ -2004,6 +2084,130 @@ def api_do_test_ports():
         })
     except Exception as e:
         return _api_error('DO test-ports', e, di=di, mi=mi)
+
+
+def _live_check_snapshot() -> dict:
+    with _live_check_lock:
+        rows = list(_live_check_state['rows'])
+        passed, failed = _mvbcm_counts(rows)
+        return {
+            'running': _live_check_state['running'],
+            'done': _live_check_state['done'],
+            'stopped': _live_check_state['stopped'],
+            'error': _live_check_state['error'],
+            'rows': rows,
+            'passed': passed,
+            'failed': failed,
+            'board': _live_check_state['board'],
+        }
+
+
+@app.route('/api/live-check/status')
+def api_live_check_status():
+    """API: Live-check rows scored so far."""
+    return jsonify(_live_check_snapshot())
+
+
+@app.route('/api/live-check/stop', methods=['POST'])
+def api_live_check_stop():
+    """API: Stop the live-check poll and append rows to the MV BCM CSV."""
+    with _live_check_lock:
+        running = _live_check_state['running']
+    if not running:
+        return jsonify({'stopped': False, 'message': 'No live check running'})
+    _live_check_stop.set()
+    add_log('Live check stop requested')
+    return jsonify({'stopped': True})
+
+
+@app.route('/api/live-check/start', methods=['POST'])
+def api_live_check_start():
+    """API: Poll GET /api/live and score every analog and digital channel."""
+    data, err = _parse_json()
+    if err:
+        return err
+    try:
+        board = _board_url(data.get('board', ''))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    try:
+        try:
+            from nidaq_controller.mvbcm.live_check import parse_inputs
+        except ModuleNotFoundError:
+            from mvbcm.live_check import parse_inputs
+        analog, digital = parse_inputs(data.get('analog'), data.get('digital'))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+
+    with _live_check_lock:
+        if _live_check_state['running']:
+            return jsonify({'error': 'A live check is already running'}), 409
+        _live_check_stop.clear()
+        _live_check_state.update({
+            'running': True,
+            'done': False,
+            'stopped': False,
+            'error': '',
+            'rows': [],
+            'board': board,
+        })
+
+    def _worker():
+        try:
+            from nidaq_controller.mvbcm.live import LiveError
+            from nidaq_controller.mvbcm.live_check import (
+                DEFAULT_RESULTS,
+                append_results,
+                fetch_and_score,
+                live_error_row,
+            )
+        except ModuleNotFoundError:
+            from mvbcm.live import LiveError
+            from mvbcm.live_check import (
+                DEFAULT_RESULTS,
+                append_results,
+                fetch_and_score,
+                live_error_row,
+            )
+
+        step = 0
+        try:
+            while not _live_check_stop.is_set():
+                step += 1
+                try:
+                    batch = fetch_and_score(board, analog, digital, step)
+                except LiveError as exc:
+                    batch = [live_error_row(step, str(exc))]
+                except Exception as exc:
+                    add_log(f'Live check failed: {exc}', 'ERROR')
+                    with _live_check_lock:
+                        _live_check_state['error'] = str(exc)
+                    break
+                with _live_check_lock:
+                    _live_check_state['rows'].extend(batch)
+                if _live_check_stop.wait(5.0):
+                    break
+        finally:
+            with _live_check_lock:
+                kept = list(_live_check_state['rows'])
+                _live_check_state['running'] = False
+                _live_check_state['done'] = True
+                _live_check_state['stopped'] = _live_check_stop.is_set()
+            if kept:
+                try:
+                    with _mvbcm_lock:
+                        append_results(DEFAULT_RESULTS, kept)
+                except Exception as exc:
+                    add_log(f'Live check CSV save failed: {exc}', 'ERROR')
+                    with _live_check_lock:
+                        if not _live_check_state['error']:
+                            _live_check_state['error'] = f'CSV save failed: {exc}'
+            passed, failed = _mvbcm_counts(kept)
+            add_log(f'Live check finished: {passed} pass, {failed} fail')
+
+    add_log(f'Live check started -> {board}')
+    threading.Thread(target=_worker, name='live-check', daemon=True).start()
+    return jsonify({'started': True, 'board': board})
 
 
 @app.route('/api/log')
