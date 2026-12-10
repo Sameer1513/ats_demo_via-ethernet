@@ -433,68 +433,116 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=1,
         help="How many trip+close pairs to run (default 1)",
     )
+    parser.add_argument(
+        "--scripts",
+        default=None,
+        help="Comma-separated catalog ids, in any order. Default keeps the older flags.",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Run every script marked in_all. EMC is not included.",
+    )
+    parser.add_argument("--di-cycles", type=int, default=1)
+    parser.add_argument("--fault-cycles", type=int, default=1)
+    parser.add_argument(
+        "--harmonics",
+        default=None,
+        help="Odd harmonics as order:percent, for example 3:10,5:5",
+    )
     return parser.parse_args(argv)
 
 
+def _parse_harmonics(text: str | None) -> dict[int, float]:
+    if not text:
+        return {}
+    parsed: dict[int, float] = {}
+    for item in text.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        order_text, _, pct_text = part.partition(":")
+        try:
+            order = int(order_text)
+            pct = float(pct_text)
+        except ValueError as exc:
+            raise ValueError(f"harmonic {part!r} must be order:percent") from exc
+        parsed[order] = pct
+    return parsed
+
+
+def _cli_script_ids(args: argparse.Namespace) -> list[str] | None:
+    """None lets resolve_ids pick Run all. Flags stay aliases when --scripts is absent."""
+    from nidaq_controller.mvbcm.catalog import resolve_ids
+
+    if args.scripts:
+        return resolve_ids([item.strip() for item in args.scripts.split(",") if item.strip()])
+    if args.all:
+        return None
+    if args.trip_close_only:
+        return ["trip_close"]
+    if args.trip_close:
+        return ["analog", "trip_close"]
+    return ["analog"]
+
+
 def main(argv: list[str] | None = None) -> int:
+    from nidaq_controller.mvbcm.breaker_ops import MvbcmStopped
+    from nidaq_controller.mvbcm.catalog import RunContext, run_selected
+
     args = _parse_args(argv)
     if args.settle < 0:
         print("settle must be >= 0", file=sys.stderr)
         return 2
-    if args.trip_close_cycles < 1:
-        print("trip-close-cycles must be >= 1", file=sys.stderr)
+    if args.trip_close_cycles < 1 or args.di_cycles < 1 or args.fault_cycles < 1:
+        print("cycle counts must be >= 1", file=sys.stderr)
         return 2
-    run_breaker = args.trip_close or args.trip_close_only
-    rows: list[dict] = []
     try:
-        if not args.trip_close_only:
-            groups = enabled_groups(args.group)
-            steps = load_steps(args.workbook)
-            rows.extend(
-                run_groups(
-                    groups,
-                    steps,
-                    board=args.board,
-                    device=args.device,
-                    settle=args.settle,
-                    timeout=args.timeout,
-                )
-            )
-        if run_breaker:
-            if args.trip_channels is not None:
-                channels = load_channels_json(args.trip_channels)
-            else:
-                channels = default_trip_channels()
-            trip_device = args.trip_device or device_name_from_channels(channels)
-            print(
-                f"group trip_close kind=breaker counter check "
-                f"cycles={args.trip_close_cycles} device={trip_device or 'auto'}"
-            )
-            from nidaq_controller.mvbcm.breaker_ops import EVENT_SETTLE_S
-            breaker_settle = max(float(args.settle), EVENT_SETTLE_S)
-            print(f"breaker event wait={breaker_settle:.0f}s after trip/close")
-            breaker_rows = run_trip_close_test(
-                args.board,
-                device=trip_device,
-                channels=channels,
-                settle=breaker_settle,
-                timeout=args.timeout,
-                cycles=args.trip_close_cycles,
-            )
-            for row in breaker_rows:
-                _print_result(row)
-            rows.extend(breaker_rows)
+        harmonics = _parse_harmonics(args.harmonics)
+        script_ids = _cli_script_ids(args)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    def _open_trip():
+        if args.trip_channels is not None:
+            channels = load_channels_json(args.trip_channels)
+        else:
+            channels = default_trip_channels()
+        trip_device = args.trip_device or device_name_from_channels(channels)
+        return None, None, channels, trip_device
+
+    ctx = RunContext(
+        board=args.board,
+        current_device=args.device,
+        settle=args.settle,
+        timeout=args.timeout,
+        trip_close_cycles=args.trip_close_cycles,
+        di_cycles=args.di_cycles,
+        fault_cycles=args.fault_cycles,
+        harmonics=harmonics,
+        open_trip=_open_trip,
+        cleanup_digital=True,
+        console_echo=True,
+        group=args.group,
+        on_row=_print_result,
+    )
+    try:
+        rows = run_selected(script_ids, ctx)
+    except MvbcmStopped:
+        print("stopped", file=sys.stderr)
+        return 2
     except (OSError, RuntimeError, ValueError, LiveError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
     if not rows:
-        print("No tests ran. Enable a group or pass --trip-close / --trip-close-only.", file=sys.stderr)
+        print("No tests ran.", file=sys.stderr)
         return 2
 
     append_results(args.output, rows)
     passed = sum(1 for row in rows if row["result"] == "PASS")
-    failed = len(rows) - passed
+    failed = sum(1 for row in rows if row["result"] == "FAIL")
     print(f"{passed} pass, {failed} fail, {len(rows)} total -> {args.output}")
     return 0 if failed == 0 else 1
 

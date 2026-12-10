@@ -1,0 +1,20 @@
+2026-12-10 15:54:11 | INFO     | app_logging.logger | Logging initialized - Level: INFO, Directory: D:\Software\RM\ats_demo_via-ethernet\logs
+2026-12-10 15:54:11 | INFO     | core.task_manager | TaskManager initialized
+2026-12-10 15:54:11 | INFO     | core.device_manager | DeviceManager initialized
+2026-12-10 15:54:11 | INFO     | nidaq_controller.web.app | ATS Test System module loaded
+2026-12-10 15:54:14 | INFO     | core.device_manager | Discovering NI DAQ devices... (0 found)
+2026-12-10 15:54:14 | INFO     | core.device_manager | Device discovery complete. 0 device(s) found.
+2026-12-10 16:01:17 | INFO     | app_logging.logger | Logging initialized - Level: INFO, Directory: D:\Software\RM\ats_demo_via-ethernet\logs
+2026-12-10 16:01:17 | INFO     | core.task_manager | TaskManager initialized
+2026-12-10 16:01:17 | INFO     | core.device_manager | DeviceManager initialized
+2026-12-10 16:01:17 | INFO     | nidaq_controller.web.app | ATS Test System module loaded
+2026-12-10 16:01:18 | INFO     | core.device_manager | Discovering NI DAQ devices... (0 found)
+2026-12-10 16:01:18 | INFO     | core.device_manager | Device discovery complete. 0 device(s) found.
+2026-12-10 16:03:56 | INFO     | app_logging.logger | Logging initialized - Level: INFO, Directory: D:\Software\RM\ats_demo_via-ethernet\logs
+2026-12-10 16:03:56 | INFO     | core.task_manager | TaskManager initialized
+2026-12-10 16:03:56 | INFO     | core.device_manager | DeviceManager initialized
+2026-12-10 16:03:56 | INFO     | nidaq_controller.web.app | ATS Test System module loaded
+2026-12-10 16:03:57 | INFO     | core.device_manager | Discovering NI DAQ devices... (0 found)
+2026-12-10 16:03:57 | INFO     | core.device_manager | Device discovery complete. 0 device(s) found.
+2026-12-10 16:03:57 | INFO     | nidaq_controller.daq_io.output | AnalogOutputController initialized for Dev1 (4 AO channels)
+2026-12-10 16:03:57 | INFO     | nidaq_controller.daq_io.output | Started simultaneous DC output: channels=['Dev1/ao0', 'Dev1/ao1', 'Dev1/ao2', 'Dev1/ao4'] values=[0.012, 0.012, 0.012, 0.012] A

@@ -2078,391 +2078,56 @@ def api_mvbcm_stop():
     return jsonify({'stopped': True})
 
 
-@app.route('/api/mvbcm/run', methods=['POST'])
-def api_mvbcm_run():
-    """API: Run the enabled MV BCM group against the board live API."""
-    di = mi = None
-    try:
-        data, err = _parse_json()
-        if err:
-            return err
-        di, mi, err = _require_indices(data)
-        if err:
-            return err
-        try:
-            board = _board_url(data.get('board', ''))
-        except ValueError as exc:
-            return jsonify({'error': str(exc)}), 400
-
-        # Independent sections: analog / CT / trip_close / di_check.
-        if 'analog' in data:
-            run_analog = bool(data.get('analog'))
-        else:
-            run_analog = True
-        run_ct = bool(data.get('ct', False))
-        trip_close = bool(data.get('trip_close', True))
-        run_di = bool(data.get('di_check', False))
-        run_fault = bool(data.get('fault_trip_close', False))
-        if not run_analog and not run_ct and not trip_close and not run_di and not run_fault:
-            return jsonify({
-                'error': 'Select Analog, CT, Trip/close, DI check, and/or Fault trip/close',
-            }), 400
-        try:
-            trip_close_cycles = int(data.get('trip_close_cycles', 1))
-        except (TypeError, ValueError):
-            return jsonify({'error': 'trip_close_cycles must be an integer'}), 400
-        if trip_close and trip_close_cycles < 1:
-            return jsonify({'error': 'trip_close_cycles must be >= 1'}), 400
-        try:
-            di_cycles = int(data.get('di_cycles', 1))
-        except (TypeError, ValueError):
-            return jsonify({'error': 'di_cycles must be an integer'}), 400
-        if run_di and di_cycles < 1:
-            return jsonify({'error': 'di_cycles must be >= 1'}), 400
-        try:
-            fault_cycles = int(data.get('fault_cycles', 1))
-        except (TypeError, ValueError):
-            return jsonify({'error': 'fault_cycles must be an integer'}), 400
-        if run_fault and fault_cycles < 1:
-            return jsonify({'error': 'fault_cycles must be >= 1'}), 400
-        try:
-            harmonic_h3_pct = float(data.get('harmonic_h3_pct', 10.0))
-        except (TypeError, ValueError):
-            return jsonify({'error': 'harmonic_h3_pct must be a number'}), 400
-        harmonic_map = {}
-        repo_root = Path(__file__).resolve().parents[2]
-        if str(repo_root) not in sys.path:
-            sys.path.append(str(repo_root))
-        try:
-            from nidaq_controller.mvbcm.harmonic_ops import normalize_harmonics
-        except ModuleNotFoundError:
-            from mvbcm.harmonic_ops import normalize_harmonics
-        try:
-            harmonic_map = normalize_harmonics(
-                data.get('harmonics'),
-                fallback_h3_pct=harmonic_h3_pct,
-                require=False,
-            )
-        except ValueError as exc:
-            return jsonify({'error': str(exc)}), 400
-        run_iph_h = bool(run_analog and harmonic_map)
-        run_imtr_h = bool(run_ct and harmonic_map)
-
-        _device, module, error = get_controller(di, mi)
-        if error:
-            return jsonify({'error': error}), 400
-        if '9266' not in (module.product_type or '').upper():
-            return jsonify({'error': 'This test runs on an NI-9266'}), 400
-
-        with _mvbcm_lock:
-            if _mvbcm_state['running']:
-                return jsonify({'error': 'A test is already running'}), 409
-            _mvbcm_stop.clear()
-            _mvbcm_state.update({
-                'running': True,
-                'done': False,
-                'stopped': False,
-                'error': '',
-                'rows': [],
-                'passed': 0,
-                'failed': 0,
-                'device_idx': di,
-                'module_idx': mi,
-                'board': board,
-                'device': module.name,
-            })
-
-        device_name = module.name
-        trip_device = (data.get('trip_device') or '').strip() or None
-
-        def _should_stop() -> bool:
-            return _mvbcm_stop.is_set()
-
-        def _worker():
-            rows = []
-            stopped = False
-            try:
-                repo_root = Path(__file__).resolve().parents[2]
-                if str(repo_root) not in sys.path:
-                    sys.path.append(str(repo_root))
-                from nidaq_controller.mvbcm.run_mvbcm import (
-                    append_results,
-                    run_groups,
-                    DEFAULT_RESULTS,
-                )
-                from nidaq_controller.mvbcm.sheet import load_steps
-                from nidaq_controller.mvbcm.channel_map import enabled_groups
-                from nidaq_controller.mvbcm.breaker_ops import (
-                    EVENT_SETTLE_S,
-                    MvbcmStopped,
-                    default_trip_channels,
-                    device_name_from_channels,
-                    run_trip_close_test,
-                )
-                from nidaq_controller.mvbcm.ct_ops import run_ct_peak_test
-                from nidaq_controller.mvbcm.di_ops import DI_SETTLE_S, run_di_check_test
-                from nidaq_controller.mvbcm.fault_ops import (
-                    FAULT_EVENT_WAIT_S,
-                    run_fault_trip_close_test,
-                )
-                from nidaq_controller.mvbcm.harmonic_ops import run_harmonic_test
-
-                _stop_module_ao(di, mi)
-                _stop_modules_by_product('9264')
-                parts = []
-                if run_analog:
-                    parts.append('analog')
-                if run_ct:
-                    parts.append('CT')
-                if run_iph_h or run_imtr_h:
-                    hn = '+'.join(
-                        f'H{n} {pct:g}%' for n, pct in harmonic_map.items()
-                    )
-                    who = []
-                    if run_iph_h:
-                        who.append('iph')
-                    if run_imtr_h:
-                        who.append('imtr')
-                    parts.append(f'harmonic {"+".join(who)} {hn}')
-                if run_di:
-                    parts.append(f'DI check×{di_cycles}')
-                if run_fault:
-                    parts.append(f'fault trip/close×{fault_cycles}')
-                if trip_close:
-                    parts.append(f'trip/close×{trip_close_cycles}')
-                add_log(
-                    f"MV BCM run started on {device_name} -> {board} "
-                    f"({', '.join(parts)})"
-                )
-
-                def _on_row(row):
-                    with _mvbcm_lock:
-                        _mvbcm_state['rows'].append(row)
-
-                if run_analog:
-                    rows = run_groups(
-                        enabled_groups(),
-                        load_steps(),
-                        board=board,
-                        device=device_name,
-                        settle=3.0,
-                        timeout=5.0,
-                        on_row=_on_row,
-                        should_stop=_should_stop,
-                    )
-
-                if run_ct and not _should_stop():
-                    from nidaq_controller.mvbcm.stimuli.voltage import find_9264
-                    ct_device = find_9264()
-                    add_log(
-                        f"MV BCM CT (MTR-03 peak + AI-02 RMS, 11 each) "
-                        f"on {ct_device} ao0"
-                    )
-                    _stop_module_ao(di, mi)
-                    _stop_modules_by_product('9264')
-                    ct_rows = run_ct_peak_test(
-                        board,
-                        device=ct_device,
-                        settle=3.0,
-                        timeout=5.0,
-                        on_row=_on_row,
-                        should_stop=_should_stop,
-                        include_peak=True,
-                        include_rms=True,
-                    )
-                    rows.extend(ct_rows)
-
-                if (run_iph_h or run_imtr_h) and not _should_stop():
-                    from nidaq_controller.mvbcm.stimuli.voltage import find_9264
-                    harm_device = find_9264()
-                    hn = '+'.join(
-                        f'H{n} {pct:g}%' for n, pct in harmonic_map.items()
-                    )
-                    harm_targets = []
-                    if run_iph_h:
-                        harm_targets.append("iph")
-                    if run_imtr_h:
-                        harm_targets.append("imtr")
-                    if harm_targets:
-                        add_log(
-                            f"MV BCM harmonic {'+'.join(harm_targets)} {hn} "
-                            f"of live peak_eng on {harm_device} ao0"
-                        )
-                        _stop_module_ao(di, mi)
-                        _stop_modules_by_product('9264')
-                        harm_rows = run_harmonic_test(
-                            board,
-                            targets=tuple(harm_targets),
-                            device=harm_device,
-                            settle=3.0,
-                            timeout=5.0,
-                            harmonics=harmonic_map,
-                            on_row=_on_row,
-                            should_stop=_should_stop,
-                        )
-                        rows.extend(harm_rows)
-
-                if run_di and not _should_stop():
-                    channels = default_trip_channels()
-                    prefer = (
-                        trip_device
-                        or device_name_from_channels(channels or {})
-                        or "Dev9"
-                    )
-                    trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
-                    dio = get_dio_controller(trip_di, trip_mi, trip_mod)
-                    add_log(
-                        f"MV BCM DI check USB2 wet Ch1/2/3/4/6 on "
-                        f"{trip_mod.name} ({di_cycles} cycle(s), "
-                        f"settle {DI_SETTLE_S:.0f}s)"
-                    )
-                    di_rows = run_di_check_test(
-                        board,
-                        device=trip_mod.name,
-                        module=trip_mod,
-                        channels=channels,
-                        settle=DI_SETTLE_S,
-                        timeout=5.0,
-                        cycles=di_cycles,
-                        on_row=_on_row,
-                        controller_factory=lambda _m: dio,
-                        cleanup=False,
-                        should_stop=_should_stop,
-                    )
-                    rows.extend(di_rows)
-
-                if run_fault and not _should_stop():
-                    channels = default_trip_channels()
-                    prefer = (
-                        trip_device
-                        or device_name_from_channels(channels or {})
-                        or "Dev9"
-                    )
-                    trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
-                    dio = get_dio_controller(trip_di, trip_mi, trip_mod)
-                    add_log(
-                        f"MV BCM fault trip/close on {trip_mod.name} "
-                        f"({fault_cycles} cycle(s), counter wait "
-                        f"{FAULT_EVENT_WAIT_S:.0f}s)"
-                    )
-                    fault_rows = run_fault_trip_close_test(
-                        board,
-                        device=trip_mod.name,
-                        module=trip_mod,
-                        channels=channels,
-                        timeout=30.0,
-                        cycles=fault_cycles,
-                        on_row=_on_row,
-                        controller_factory=lambda _m: dio,
-                        cleanup=False,
-                        should_stop=_should_stop,
-                    )
-                    rows.extend(fault_rows)
-
-                if trip_close and not _should_stop():
-                    # Same path as Apply trip: shared get_dio_controller +
-                    # apply_breaker_operation on the USB wet-DO module.
-                    channels = default_trip_channels()
-                    prefer = (
-                        trip_device
-                        or device_name_from_channels(channels or {})
-                        or "Dev9"
-                    )
-                    trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
-                    dio = get_dio_controller(trip_di, trip_mi, trip_mod)
-                    add_log(
-                        f"MV BCM trip/close via Apply-trip path on "
-                        f"{trip_mod.name} ({trip_close_cycles} cycle(s))"
-                    )
-                    add_log(
-                        f"MV BCM event wait {EVENT_SETTLE_S:.0f}s after trip/close"
-                    )
-                    breaker_rows = run_trip_close_test(
-                        board,
-                        device=trip_mod.name,
-                        module=trip_mod,
-                        channels=channels,
-                        settle=EVENT_SETTLE_S,
-                        timeout=5.0,
-                        cycles=trip_close_cycles,
-                        on_row=_on_row,
-                        controller_factory=lambda _m: dio,
-                        cleanup=False,
-                        should_stop=_should_stop,
-                    )
-                    rows.extend(breaker_rows)
-
-                if _should_stop():
-                    stopped = True
-                    raise MvbcmStopped('stopped by user')
-
-                append_results(DEFAULT_RESULTS, rows)
-                passed, failed = _mvbcm_counts(rows)
-                add_log(f"MV BCM run finished: {passed} pass, {failed} fail")
-            except Exception as exc:
-                from nidaq_controller.mvbcm.breaker_ops import MvbcmStopped as _Stopped
-                stopped = isinstance(exc, _Stopped) or _should_stop()
-                if stopped:
-                    try:
-                        _stop_module_ao(di, mi)
-                        _stop_modules_by_product('9264')
-                    except Exception:
-                        pass
-                    with _mvbcm_lock:
-                        kept = list(_mvbcm_state['rows'])
-                        _mvbcm_state['error'] = 'stopped by user'
-                        _mvbcm_state['stopped'] = True
-                    add_log(f"MV BCM run stopped ({len(kept)} result(s) kept)")
-                    if kept:
-                        try:
-                            from nidaq_controller.mvbcm.run_mvbcm import (
-                                append_results,
-                                DEFAULT_RESULTS,
-                            )
-                            append_results(DEFAULT_RESULTS, kept)
-                        except Exception:
-                            pass
-                else:
-                    add_log(f"MV BCM run failed: {exc}", 'ERROR')
-                    with _mvbcm_lock:
-                        _mvbcm_state['error'] = str(exc)
-            finally:
-                with _mvbcm_lock:
-                    _mvbcm_state['running'] = False
-                    _mvbcm_state['done'] = True
-                    if stopped:
-                        _mvbcm_state['stopped'] = True
-
-        threading.Thread(target=_worker, name='mvbcm-run', daemon=True).start()
-        return jsonify({
-            'started': True,
-            'board': board,
-            'device': device_name,
-            'analog': run_analog,
-            'ct': run_ct,
-            'harmonic': bool(run_iph_h or run_imtr_h),
-            'harmonic_h3_pct': harmonic_map.get(3, 0),
-            'harmonics': [
-                {'order': n, 'pct': pct} for n, pct in harmonic_map.items()
-            ],
-            'di_check': run_di,
-            'di_cycles': di_cycles if run_di else 0,
-            'fault_trip_close': run_fault,
-            'fault_cycles': fault_cycles if run_fault else 0,
-            'trip_close': trip_close,
-            'trip_close_cycles': trip_close_cycles if trip_close else 0,
-        })
-    except Exception as e:
-        with _mvbcm_lock:
-            if _mvbcm_state['running'] and not _mvbcm_state['rows']:
-                _mvbcm_state['running'] = False
-                _mvbcm_state['done'] = True
-                _mvbcm_state['error'] = str(e)
-        return _api_error('MV BCM run', e, di=di, mi=mi)
+def _mvbcm_repo_root() -> Path:
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.append(str(repo_root))
+    return repo_root
 
 
-def _launch_mvbcm_event(di, mi, board, device_name, label, runner_name):
-    """Background runner for Fault current and Close event. Not the main Run path."""
+def _mvbcm_script_ids(data: dict):
+    """A list of catalog ids, or None for Run all."""
+    _mvbcm_repo_root()
+    from nidaq_controller.mvbcm.catalog import resolve_ids
+
+    legacy = (
+        ("analog", "analog"),
+        ("ct", "ct"),
+        ("di_check", "di"),
+        ("fault_trip_close", "fault_trip_close"),
+        ("trip_close", "trip_close"),
+    )
+    if data.get("scripts") is not None:
+        scripts = data.get("scripts")
+        if isinstance(scripts, str):
+            scripts = [part.strip() for part in scripts.split(",") if part.strip()]
+        if not isinstance(scripts, list):
+            raise ValueError("scripts must be a list of ids")
+        return resolve_ids([str(item) for item in scripts])
+    if any(key in data for key, _sid in legacy):
+        chosen = [sid for key, sid in legacy if data.get(key)]
+        if not chosen:
+            raise ValueError("Select at least one script")
+        return resolve_ids(chosen)
+    return None
+
+
+def _spawn_catalog_run(
+    board: str,
+    device_name: str | None,
+    script_ids,
+    *,
+    di,
+    mi,
+    trip_device,
+    trip_close_cycles: int,
+    di_cycles: int,
+    fault_cycles: int,
+    harmonics: dict,
+    label: str,
+):
+    """State is already marked running. One sequence, then one CSV append."""
+
     def _should_stop() -> bool:
         return _mvbcm_stop.is_set()
 
@@ -2470,63 +2135,59 @@ def _launch_mvbcm_event(di, mi, board, device_name, label, runner_name):
         rows = []
         stopped = False
         try:
-            repo_root = Path(__file__).resolve().parents[2]
-            if str(repo_root) not in sys.path:
-                sys.path.append(str(repo_root))
+            _mvbcm_repo_root()
             from nidaq_controller.mvbcm.breaker_ops import (
                 MvbcmStopped,
                 default_trip_channels,
                 device_name_from_channels,
             )
+            from nidaq_controller.mvbcm.catalog import RunContext, run_selected
             from nidaq_controller.mvbcm.run_mvbcm import DEFAULT_RESULTS, append_results
+            from nidaq_controller.mvbcm.stimuli.current import find_9266
             from nidaq_controller.mvbcm.stimuli.voltage import find_9264
-            if runner_name == 'close':
-                from nidaq_controller.mvbcm.close_event import run_close_event as run
-            elif runner_name == 'emc':
-                from nidaq_controller.mvbcm.emc import run_emc as run
-            elif runner_name == 'motor':
-                from nidaq_controller.mvbcm.motor_run import run_motor_run as run
-            elif runner_name == 'fault_no_trip':
-                from nidaq_controller.mvbcm.fault_current import (
-                    run_fault_current_without_trip as run,
-                )
-            else:
-                from nidaq_controller.mvbcm.fault_current import run_fault_current as run
 
-            _stop_module_ao(di, mi)
+            _stop_modules_by_product('9266')
             _stop_modules_by_product('9264')
-            voltage_device = find_9264()
-            if runner_name != 'fault_no_trip':
+            current_device = device_name or find_9266()
+            try:
+                voltage_device = find_9264()
+            except Exception:
+                voltage_device = None
+
+            def _open_trip():
                 channels = default_trip_channels()
-                prefer = device_name_from_channels(channels or {}) or "Dev9"
+                prefer = (
+                    trip_device
+                    or device_name_from_channels(channels or {})
+                    or "Dev9"
+                )
                 trip_di, trip_mi, trip_mod = _find_trip_dio_indices(prefer)
                 dio = get_dio_controller(trip_di, trip_mi, trip_mod)
-            add_log(f"MV BCM {label} on {device_name} -> {board}")
+                return trip_mod, (lambda _m, _dio=dio: _dio), channels, trip_mod.name
+
+            names = "all" if script_ids is None else ", ".join(script_ids)
+            add_log(f"MV BCM {label} on {current_device} -> {board} ({names})")
 
             def _on_row(row):
                 with _mvbcm_lock:
                     _mvbcm_state['rows'].append(row)
 
-            if runner_name == 'fault_no_trip':
-                rows = run(
-                    board,
-                    voltage_device=voltage_device,
-                    timeout=5.0,
-                    on_row=_on_row,
-                    should_stop=_should_stop,
-                )
-            else:
-                rows = run(
-                    board,
-                    voltage_device=voltage_device,
-                    current_device=device_name,
-                    channels=channels,
-                    module=trip_mod,
-                    controller_factory=lambda _m: dio,
-                    timeout=5.0,
-                    on_row=_on_row,
-                    should_stop=_should_stop,
-                )
+            ctx = RunContext(
+                board=board,
+                current_device=current_device,
+                voltage_device=voltage_device,
+                on_row=_on_row,
+                should_stop=_should_stop,
+                timeout=5.0,
+                settle=3.0,
+                trip_close_cycles=trip_close_cycles,
+                di_cycles=di_cycles,
+                fault_cycles=fault_cycles,
+                harmonics=harmonics,
+                open_trip=_open_trip,
+                cleanup_digital=False,
+            )
+            rows = run_selected(script_ids, ctx)
             if _should_stop():
                 stopped = True
                 raise MvbcmStopped('stopped by user')
@@ -2538,7 +2199,7 @@ def _launch_mvbcm_event(di, mi, board, device_name, label, runner_name):
             stopped = isinstance(exc, _Stopped) or _should_stop()
             if stopped:
                 try:
-                    _stop_module_ao(di, mi)
+                    _stop_modules_by_product('9266')
                     _stop_modules_by_product('9264')
                 except Exception:
                     pass
@@ -2565,6 +2226,138 @@ def _launch_mvbcm_event(di, mi, board, device_name, label, runner_name):
                     _mvbcm_state['stopped'] = True
 
     threading.Thread(target=_worker, name=f'mvbcm-{label}', daemon=True).start()
+
+
+@app.route('/bcm')
+def bcm_page():
+    """BCM script page, separate from the NI manual screens."""
+    resp = make_response(render_template('bcm.html'))
+    resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
+    return resp
+
+
+@app.route('/api/mvbcm/catalog')
+def api_mvbcm_catalog():
+    """API: Script ids, labels, and which ones Run all includes."""
+    _mvbcm_repo_root()
+    from nidaq_controller.mvbcm.catalog import public_catalog
+    return jsonify({'scripts': public_catalog()})
+
+
+@app.route('/api/mvbcm/run', methods=['POST'])
+def api_mvbcm_run():
+    """API: Run the enabled MV BCM group against the board live API."""
+    di = mi = None
+    try:
+        data, err = _parse_json()
+        if err:
+            return err
+        di = data.get('device_idx')
+        mi = data.get('module_idx')
+        device_name = None
+        if di is not None or mi is not None:
+            di, mi, err = _require_indices(data)
+            if err:
+                return err
+            _device, module, error = get_controller(di, mi)
+            if error:
+                return jsonify({'error': error}), 400
+            if '9266' not in (module.product_type or '').upper():
+                return jsonify({'error': 'This test runs on an NI-9266'}), 400
+            device_name = module.name
+        try:
+            board = _board_url(data.get('board', ''))
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        try:
+            script_ids = _mvbcm_script_ids(data)
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        try:
+            trip_close_cycles = int(data.get('trip_close_cycles', 1))
+            di_cycles = int(data.get('di_cycles', 1))
+            fault_cycles = int(data.get('fault_cycles', 1))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'cycle counts must be integers'}), 400
+        if min(trip_close_cycles, di_cycles, fault_cycles) < 1:
+            return jsonify({'error': 'cycle counts must be >= 1'}), 400
+        _mvbcm_repo_root()
+        from nidaq_controller.mvbcm.harmonic_ops import normalize_harmonics
+        try:
+            harmonic_map = normalize_harmonics(
+                data.get('harmonics'),
+                fallback_h3_pct=0.0,
+                require=False,
+            )
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        trip_device = (data.get('trip_device') or '').strip() or None
+        with _mvbcm_lock:
+            if _mvbcm_state['running']:
+                return jsonify({'error': 'A test is already running'}), 409
+            _mvbcm_stop.clear()
+            _mvbcm_state.update({
+                'running': True,
+                'done': False,
+                'stopped': False,
+                'error': '',
+                'rows': [],
+                'passed': 0,
+                'failed': 0,
+                'device_idx': di if di is not None else -1,
+                'module_idx': mi if mi is not None else -1,
+                'board': board,
+                'device': device_name or '',
+            })
+        _spawn_catalog_run(
+            board,
+            device_name,
+            script_ids,
+            di=di,
+            mi=mi,
+            trip_device=trip_device,
+            trip_close_cycles=trip_close_cycles,
+            di_cycles=di_cycles,
+            fault_cycles=fault_cycles,
+            harmonics=harmonic_map,
+            label='run',
+        )
+        return jsonify({
+            'started': True,
+            'board': board,
+            'device': device_name or '',
+            'scripts': script_ids,
+        })
+    except Exception as e:
+        with _mvbcm_lock:
+            if _mvbcm_state['running'] and not _mvbcm_state['rows']:
+                _mvbcm_state['running'] = False
+                _mvbcm_state['done'] = True
+                _mvbcm_state['error'] = str(e)
+        return _api_error('MV BCM run', e, di=di, mi=mi)
+
+
+def _launch_mvbcm_event(di, mi, board, device_name, label, runner_name):
+    """One catalog id. State is already marked running."""
+    names = {
+        "close": "close_event",
+        "emc": "emc",
+        "motor": "motor_run",
+        "fault_no_trip": "fault_current_no_trip",
+    }
+    _spawn_catalog_run(
+        board,
+        device_name,
+        [names.get(runner_name, "fault_current")],
+        di=di,
+        mi=mi,
+        trip_device=None,
+        trip_close_cycles=1,
+        di_cycles=1,
+        fault_cycles=1,
+        harmonics={},
+        label=label,
+    )
 
 
 def _begin_mvbcm_event(data):

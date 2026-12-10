@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BCM tests</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: Segoe UI, sans-serif; background: #1a1a2e; color: #e0e0e0; }
+        nav { display: flex; justify-content: space-between; align-items: center; padding: 12px 24px; background: #16213e; border-bottom: 2px solid #0f3460; }
+        nav h1 { margin: 0; font-size: 20px; color: #00d4ff; }
+        a { color: #00d4ff; }
+        main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+        section { background: #16213e; border-radius: 8px; padding: 14px; margin-bottom: 14px; }
+        h2 { margin: 0 0 10px; font-size: 16px; color: #00d4ff; }
+        label { font-size: 13px; color: #ccc; }
+        input, button { font: inherit; }
+        input[type="text"], input[type="number"] { background: #0f3460; color: #fff; border: 1px solid #1a4a7a; border-radius: 4px; padding: 4px 8px; }
+        button { border: none; border-radius: 4px; padding: 6px 12px; cursor: pointer; }
+        .go { background: #e65100; color: #fff; }
+        .stop { background: #b71c1c; color: #fff; }
+        .plain { background: #0f3460; color: #00d4ff; }
+        button:disabled { opacity: 0.45; cursor: default; }
+        .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 8px; }
+        .script { display: flex; gap: 8px; align-items: baseline; padding: 6px 0; }
+        .script small { color: #888; }
+        .harm { display: inline-flex; gap: 4px; align-items: center; margin-right: 8px; }
+        #status { color: #aaa; margin: 8px 0; }
+        #log, #live_log { max-height: 420px; overflow: auto; font-family: Consolas, monospace; font-size: 12px; background: #0d1b2a; padding: 8px; border-radius: 4px; }
+        .fail { color: #ff8a80; }
+        .ok { color: #b0bec5; }
+        .hint { color: #888; font-size: 12px; }
+    </style>
+</head>
+<body>
+<nav>
+    <h1>BCM tests</h1>
+    <a href="/">ATS screens</a>
+</nav>
+<main>
+    <section>
+        <h2>Scripts</h2>
+        <div class="row">
+            <label>Board IP <input id="board" type="text" placeholder="192.168.1.50" style="width:180px;"></label>
+            <button class="go" id="run_selected" onclick="runScripts(false)">Run selected</button>
+            <button class="go" id="run_all" onclick="runScripts(true)">Run all</button>
+            <button class="stop" id="stop" onclick="stopRun()" disabled>Stop</button>
+            <button class="plain" id="emc" onclick="runEmc()">EMC</button>
+        </div>
+        <div id="scripts">
+            <label class="script"><input type="checkbox" value="analog" checked> <span>Analog sweep</span> <small>tc1, tc2, cc, and imtr in 1 mA steps, plus iph.</small></label>
+            <label class="script"><input type="checkbox" value="ct" checked> <span>CT</span> <small>Motor CT peak and RMS on the 9264.</small></label>
+            <label class="script"><input type="checkbox" value="harmonics" checked> <span>Harmonics</span> <small>Odd harmonics as a percent of the live peak. Skipped when none are set.</small></label>
+            <label class="script"><input type="checkbox" value="di" checked> <span>DI check</span> <small>Wet digital inputs, repeated for the Times count.</small></label>
+            <label class="script"><input type="checkbox" value="trip_close" checked> <span>Trip/close</span> <small>Trip then close, repeated for the Cycles count.</small></label>
+            <label class="script"><input type="checkbox" value="fault_trip_close" checked> <span>Fault trip/close</span> <small>Fault trip then fault close, repeated for the Fault cycles count.</small></label>
+            <label class="script"><input type="checkbox" value="fault_current" checked> <span>Fault current</span> <small>2 A pre-fault, then 5, 10, 15, and 20 A crests with a wet trip.</small></label>
+            <label class="script"><input type="checkbox" value="fault_current_no_trip" checked> <span>Fault current without trip</span> <small>Same four crests. Scores the stored fault peak. 52A does not fall.</small></label>
+            <label class="script"><input type="checkbox" value="close_event" checked> <span>Close event</span> <small>Close from open, then score the 30% iph sine.</small></label>
+            <label class="script"><input type="checkbox" value="motor_run" checked> <span>Motor run</span> <small>imtr held for 1, 3, 5, and 10 s. Scores motor_run_last_ms.</small></label>
+        </div>
+        <div class="row" style="margin-top:8px;">
+            <label>Cycles <input id="cycles" type="number" min="1" value="1" style="width:64px;"></label>
+            <label>Times <input id="di_cycles" type="number" min="1" value="1" style="width:64px;"></label>
+            <label>Fault cycles <input id="fault_cycles" type="number" min="1" value="1" style="width:64px;"></label>
+        </div>
+        <div id="harmonics"></div>
+        <p class="hint">Run all is every checked-style accuracy script. EMC runs until Stop and is not part of Run all. Harmonics run only when an odd-H percent is set. Results appear below as each step is scored, then append to nidaq_controller/logs/mvbcm_results.csv.</p>
+        <div id="status">Idle</div>
+        <div id="log"></div>
+    </section>
+    <section>
+        <h2>Live check</h2>
+        <p class="hint">Polls the board until Stop. It does not run with the scripts above. Blank analog is 0. Blank digital is OFF.</p>
+        <div class="row">
+            <button class="go" id="live_start" onclick="startLive()">Start</button>
+            <button class="stop" id="live_stop" onclick="stopLive()" disabled>Stop</button>
+        </div>
+        <div id="live_inputs"></div>
+        <div id="live_status" class="hint">Idle</div>
+        <div id="live_log"></div>
+    </section>
+    <section>
+        <h2>Calibration</h2>
+        <p class="hint">Writes the board calibration. Not part of Run all. Uses the first NI-9266 from the device list.</p>
+        <div class="row">
+            <button class="go" id="cal_start" onclick="startCal()">Start calibration</button>
+            <span id="cal_status">Idle</span>
+        </div>
+    </section>
+</main>
+<script>
+const ODD_H = [3, 5, 7, 9, 11, 13, 15, 17, 19, 21];
+const LIVE_ANALOG = [['tc1','mA'],['tc2','mA'],['cc','mA'],['imtr','mA'],['iph','mV RMS'],['vctrl','V']];
+const LIVE_DIGITAL = ['trip','backtrip','close','52a','52b'];
+
+function esc(text) {
+    return String(text ?? '').replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
+function rowHtml(row) {
+    const cls = row.result === 'FAIL' ? 'fail' : 'ok';
+    const measured = row.measured === '' || row.measured == null ? '-' : row.measured;
+    const note = row.note ? ` (${row.note})` : '';
+    return `<div class="${cls}">${esc(row.result)} ${esc(row.test_id)} step ${esc(row.step)} ${esc(row.signal)} ${esc(row.phase)} ${esc(row.stimulus_value)} ${esc(row.unit)} measured ${esc(measured)} [${esc(row.min)}, ${esc(row.max)}]${esc(note)}</div>`;
+}
+
+async function api(url, method, body) {
+    const opts = {method, headers: {}};
+    if (body !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(url, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || resp.statusText);
+    return data;
+}
+
+function boardValue() {
+    const value = document.getElementById('board').value.trim();
+    if (value) localStorage.setItem('mvbcm_board_ip', value);
+    return value;
+}
+
+function harmonics() {
+    const items = [];
+    for (const order of ODD_H) {
+        const on = document.getElementById(`h${order}_on`).checked;
+        const pct = Number(document.getElementById(`h${order}`).value);
+        if (on && pct > 0) items.push({order, pct});
+    }
+    return items;
+}
+
+function cycleBody() {
+    return {
+        board: boardValue(),
+        trip_close_cycles: Number(document.getElementById('cycles').value) || 1,
+        di_cycles: Number(document.getElementById('di_cycles').value) || 1,
+        fault_cycles: Number(document.getElementById('fault_cycles').value) || 1,
+        harmonics: harmonics(),
+    };
+}
+
+function selectedIds() {
+    return [...document.querySelectorAll('#scripts input[type=checkbox]:checked')].map((el) => el.value);
+}
+
+function setBusy(busy) {
+    document.getElementById('run_selected').disabled = busy;
+    document.getElementById('run_all').disabled = busy;
+    document.getElementById('emc').disabled = busy;
+    document.getElementById('stop').disabled = !busy;
+}
+
+async function runScripts(all) {
+    const body = cycleBody();
+    if (!body.board) { document.getElementById('status').textContent = 'Enter the board IP'; return; }
+    if (!all) {
+        body.scripts = selectedIds();
+        if (!body.scripts.length) { document.getElementById('status').textContent = 'Select at least one script'; return; }
+    }
+    document.getElementById('log').innerHTML = '';
+    document.getElementById('status').textContent = 'Starting…';
+    setBusy(true);
+    try {
+        await api('/api/mvbcm/run', 'POST', body);
+        pollRun();
+    } catch (err) {
+        document.getElementById('status').textContent = err.message;
+        setBusy(false);
+    }
+}
+
+async function runEmc() {
+    const board = boardValue();
+    if (!board) { document.getElementById('status').textContent = 'Enter the board IP'; return; }
+    document.getElementById('log').innerHTML = '';
+    document.getElementById('status').textContent = 'Starting EMC…';
+    setBusy(true);
+    try {
+        await api('/api/mvbcm/run', 'POST', {board, scripts: ['emc']});
+        pollRun();
+    } catch (err) {
+        document.getElementById('status').textContent = err.message;
+        setBusy(false);
+    }
+}
+
+async function stopRun() {
+    document.getElementById('stop').disabled = true;
+    document.getElementById('status').textContent = 'Stopping…';
+    try { await api('/api/mvbcm/stop', 'POST', {}); } catch (err) {
+        document.getElementById('status').textContent = err.message;
+    }
+}
+
+function paintRun(data) {
+    const tail = data.error ? ` — ${data.error}` : '';
+    if (data.running) document.getElementById('status').textContent = `Running · ${data.rows.length} result(s)`;
+    else if (data.done) {
+        const stopped = data.stopped || (data.error || '').toLowerCase().includes('stopped');
+        document.getElementById('status').textContent = stopped
+            ? `Stopped · ${data.passed} pass, ${data.failed} fail${tail}`
+            : `${data.passed} pass, ${data.failed} fail${tail}`;
+    }
+    const log = document.getElementById('log');
+    log.innerHTML = (data.rows || []).map(rowHtml).join('');
+    log.scrollTop = log.scrollHeight;
+    setBusy(!!data.running);
+}
+
+async function pollRun() {
+    if (window._runPoll) clearInterval(window._runPoll);
+    const tick = async () => {
+        try {
+            const data = await api('/api/mvbcm/status', 'GET');
+            paintRun(data);
+            if (!data.running) {
+                clearInterval(window._runPoll);
+                window._runPoll = null;
+            }
+        } catch (err) {
+            document.getElementById('status').textContent = err.message;
+        }
+    };
+    await tick();
+    window._runPoll = setInterval(tick, 500);
+}
+
+function liveBody() {
+    const analog = {};
+    const digital = {};
+    for (const [signal] of LIVE_ANALOG) analog[signal] = document.getElementById(`la_${signal}`).value;
+    for (const signal of LIVE_DIGITAL) digital[signal] = document.getElementById(`ld_${signal}`).value || 'off';
+    localStorage.setItem('live_check_analog', JSON.stringify(analog));
+    localStorage.setItem('live_check_digital', JSON.stringify(digital));
+    return {board: boardValue(), analog, digital};
+}
+
+async function startLive() {
+    if (!boardValue()) { document.getElementById('live_status').textContent = 'Enter the board IP'; return; }
+    document.getElementById('live_log').innerHTML = '';
+    document.getElementById('live_start').disabled = true;
+    document.getElementById('live_stop').disabled = false;
+    try {
+        await api('/api/live-check/start', 'POST', liveBody());
+        pollLive();
+    } catch (err) {
+        document.getElementById('live_status').textContent = err.message;
+        document.getElementById('live_start').disabled = false;
+        document.getElementById('live_stop').disabled = true;
+    }
+}
+
+async function stopLive() {
+    document.getElementById('live_stop').disabled = true;
+    try { await api('/api/live-check/stop', 'POST', {}); } catch (err) {
+        document.getElementById('live_status').textContent = err.message;
+    }
+}
+
+function paintLive(data) {
+    const tail = data.error ? ` — ${data.error}` : '';
+    document.getElementById('live_status').textContent = data.running
+        ? `Running · ${data.rows.length} result(s)`
+        : (data.done ? `${data.passed} pass, ${data.failed} fail${tail}` : 'Idle');
+    const log = document.getElementById('live_log');
+    log.innerHTML = (data.rows || []).map(rowHtml).join('');
+    log.scrollTop = log.scrollHeight;
+    document.getElementById('live_start').disabled = !!data.running;
+    document.getElementById('live_stop').disabled = !data.running;
+}
+
+async function pollLive() {
+    if (window._livePoll) clearInterval(window._livePoll);
+    const tick = async () => {
+        try {
+            const data = await api('/api/live-check/status', 'GET');
+            paintLive(data);
+            if (!data.running) {
+                clearInterval(window._livePoll);
+                window._livePoll = null;
+            }
+        } catch (err) {
+            document.getElementById('live_status').textContent = err.message;
+        }
+    };
+    await tick();
+    window._livePoll = setInterval(tick, 500);
+}
+
+async function startCal() {
+    const board = boardValue();
+    if (!board) { document.getElementById('cal_status').textContent = 'Enter the board IP'; return; }
+    document.getElementById('cal_status').textContent = 'Looking for an NI-9266…';
+    try {
+        const data = await api('/api/devices', 'GET');
+        let found = null;
+        (data.devices || []).forEach((device, di) => {
+            (device.modules || []).forEach((mod, mi) => {
+                if (!found && String(mod.product_type || '').toUpperCase().includes('9266')) found = {di, mi};
+            });
+        });
+        if (!found) throw new Error('No NI-9266 in the device list. Refresh the ATS page, then try again.');
+        await api('/api/mvbcm/offset-calibration', 'POST', {board, device_idx: found.di, module_idx: found.mi});
+        pollCal();
+    } catch (err) {
+        document.getElementById('cal_status').textContent = err.message;
+    }
+}
+
+async function pollCal() {
+    if (window._calPoll) clearInterval(window._calPoll);
+    const tick = async () => {
+        try {
+            const data = await api('/api/mvbcm/offset-calibration/status', 'GET');
+            const tail = data.error ? ` — ${data.error}` : '';
+            document.getElementById('cal_status').textContent = `${data.stage || 'idle'}${tail}`;
+            if (!data.running) {
+                clearInterval(window._calPoll);
+                window._calPoll = null;
+            }
+        } catch (err) {
+            document.getElementById('cal_status').textContent = err.message;
+        }
+    };
+    await tick();
+    window._calPoll = setInterval(tick, 500);
+}
+
+function buildLiveInputs() {
+    let analogSaved = {};
+    let digitalSaved = {};
+    try { analogSaved = JSON.parse(localStorage.getItem('live_check_analog') || '{}'); } catch (err) { analogSaved = {}; }
+    try { digitalSaved = JSON.parse(localStorage.getItem('live_check_digital') || '{}'); } catch (err) { digitalSaved = {}; }
+    const analog = LIVE_ANALOG.map(([signal, unit]) =>
+        `<label class="harm">${esc(signal)} (${esc(unit)}) <input id="la_${signal}" type="number" step="any" value="${esc(analogSaved[signal] ?? '')}" style="width:80px;"></label>`
+    ).join('');
+    const digital = LIVE_DIGITAL.map((signal) => {
+        const value = digitalSaved[signal] === 'on' ? 'on' : 'off';
+        return `<label class="harm">${esc(signal)} <select id="ld_${signal}"><option value="off" ${value === 'off' ? 'selected' : ''}>off</option><option value="on" ${value === 'on' ? 'selected' : ''}>on</option></select></label>`;
+    }).join('');
+    document.getElementById('live_inputs').innerHTML = `<div>${analog}</div><div style="margin-top:6px;">${digital}</div>`;
+}
+
+async function init() {
+    document.getElementById('board').value = localStorage.getItem('mvbcm_board_ip') || '';
+    document.getElementById('harmonics').innerHTML = ODD_H.map((order) => {
+        const on = order === 3 ? 'checked' : '';
+        return `<label class="harm"><input id="h${order}_on" type="checkbox" ${on}>H${order}<input id="h${order}" type="number" min="0" max="100" value="10" style="width:52px;">%</label>`;
+    }).join('');
+    buildLiveInputs();
+    pollRun();
+    pollLive();
+}
+
+init();
+</script>
+</body>
+</html>

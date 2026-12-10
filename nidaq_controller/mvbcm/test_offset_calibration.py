@@ -10,7 +10,9 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nidaq_controller"))
+_repo = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_repo / "nidaq_controller"))
+sys.path.insert(0, str(_repo))
 
 from nidaq_controller.daq_io.output import AnalogOutputController, OutputMode
 from nidaq_controller.mvbcm.calibration import (
@@ -807,12 +809,12 @@ class OffsetCaptureTests(unittest.TestCase):
 
 
 class SimultaneousDcOutputTests(unittest.TestCase):
-    def test_main_page_contains_offset_calibration_control(self):
-        response = app_module.app.test_client().get("/")
+    def test_bcm_page_contains_offset_calibration_control(self):
+        response = app_module.app.test_client().get("/bcm")
 
         self.assertEqual(response.status_code, 200)
-        self.assertIn(b"Start Automatic Calibration", response.data)
-        self.assertIn(b"NI-9264 AO0", response.data)
+        self.assertIn(b"Start calibration", response.data)
+        self.assertIn(b"Not part of Run all", response.data)
 
     def test_start_route_validates_both_required_modules_without_output(self):
         device = SimpleNamespace(name="cDAQ1")
