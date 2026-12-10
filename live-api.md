@@ -19,48 +19,6 @@ Config is **not** this document — use `GET/PUT /api/config` (`/mnt/config.json
 Factory cal coeffs are separate: `GET/PUT /api/calibration` (`/mnt/calibration.json`);
 recorder applies them when computing live `rms_eng`. Live only embeds a short `rms.channels[]` summary.
 
-## Group calibration offset capture
-
-ATS reads `GET /api/config`, `GET /api/calibration`, and `GET /api/live` directly from
-the board. It reads ADC values using the configured channel ID minus one, matching
-`calibration.js`. No calibration-page browser session or extension is used.
-
-The ATS workflow first applies 12 mA for the TC1/TC2/CC/IMTR offset, followed by
-4, 8, 12, 16, and 20 mA on NI-9266 AO0/AO1/AO2/AO4. It then selects IPH and uses
-NI-9264 AO0: apply 0 Vrms for its offset, then capture the 0 mV nominal point at
-0 Vrms and the 83.25/166.5/249.75/333 mV nominals at 0.91575/1.8315/2.74725/3.663
-Vrms respectively using the ATS sine-output default of 50 Hz. Each offset and nominal
-output settles for two seconds before capture. ATS applies the supplied
-`calibration.js` validation and least-squares fit: each point is `{ref, meas_v}`,
-the fit input is `meas_v - offset_v`, and the output is one gain/intercept pair per
-signal. It merges the selected group into the existing complete calibration document,
-increments the version, and sends that document through `PUT /api/calibration`.
-After each write, ATS requires an `{ "ok": true }` response and reads
-`GET /api/calibration` before continuing. It verifies the version, offsets,
-flags, points, and preserved signal entries. For signals just written, it accepts
-finite board-reported gain/intercept values for valid fitted entries because the
-firmware may recalculate them; it does not require those coefficients to exactly
-match the ATS fit. It also validates the board-generated `applied_at` timestamp
-without requiring it to equal the timestamp from the pre-write document.
-ATS sends the JSON byte length explicitly. If a PUT connection drops or the board
-returns HTTP 411, ATS checks the saved document and retries the identical PUT up
-to three times, with increasing delays, only when the saved document does not
-match. It reports failure if the saved-state readback cannot confirm the requested
-calibration. ATS serializes its board API requests so concurrent ATS workers cannot
-overlap HTTP calls to the device.
-
-If TC1/TC2/CC/IMTR are already applied, ATS skips that group and continues with IPH.
-It rejects a partially calibrated current-loop group or an already-calibrated IPH
-signal rather than applying outputs to an invalid selection.
-
-The calibration page's signal selection, offset capture, measured-point capture, and
-fit are browser-local JavaScript actions; the board APIs do not expose a draft workflow.
-ATS now mirrors the supplied `calibration.js` behavior and applies the final result via
-the existing API. The MV BCM page may need a refresh to display the applied document.
-After the full sequence, NI-9266 AO0/AO1/AO2/AO4 remain at 20 mA and NI-9264 AO0
-remains at 3.663 Vrms. The outputs also retain the last applied reference on failure;
-return them to a safe state using the established ATS procedure before retrying.
-
 ## Channel indexing (critical)
 
 | Array | Length | Index |
@@ -175,7 +133,8 @@ Board cal (examples):
 | `motor_run_last_ms` | Last completed run duration (ms) |
 | `motor_run_avg_last_n_ms` | Mean of last N completed runs (`avg_last_n` in config) |
 | `motor_run_starts_24h` | Run starts in rolling 24 h (`motor_runs` table) |
-| `motor_inrush_last_peak` | Inrush peak from last completed run (imtr eng.) |
+| `motor_inrush_last_peak` | Inrush peak from last completed run (imtr eng.). Max \|Imtr\| inside the inrush window only |
+| `motor_peak_last` | Largest \|Imtr\| of the last completed run (imtr eng.). `counters.motor_run_last_peak_inst`. This is the whole-run peak, not the inrush-window peak |
 | `motor_i2t_last` | Motor ∫imtr² dt from last completed run (imtr eng.²·s) |
 | `iph_i2t_total_a2s` | Cumulative **Iph contact wear** I²t (`counters.i2t_total`, A²·s); incremented on fault/trip/backup trip events |
 | `iph_rms_primary` | Iph eng RMS (`rms_eng` of iph hw); `0` if no iph channel |
@@ -209,8 +168,10 @@ Per-event timing and RMS tables use **`operations`** (below). `last_event_*` fie
 | Field | Meaning |
 |-------|---------|
 | `event_num` | COMTRADE index from `comtrade_base` (e.g. `event_00160` → **160**), not SQLite `id` |
-| `ts_ms` | Event timestamp (epoch ms) |
-| `rec_slot` | `trip` / `backup_trip` / `close` / … |
+| `ts` | Trigger stamp from the second date line of that event's `.cfg`, `YYYY-MM-DD HH:MM:SS.ffffff`. Empty when the file cannot be read. This is the COMTRADE stamp, separate from `ts_ms` / `ts_us` |
+| `ts_ms` | Event trigger time from the database, epoch milliseconds |
+| `ts_us` | Microseconds within that millisecond (0–999). Together with `ts_ms` this is the database trigger time to 1 µs. Older rows are `0` |
+| `rec_slot` | `fault` / `trip` / `backup_trip` / `close` / `motor_run` |
 | `trigger_reason` | Recorder trigger string |
 | `trip_time_ms` | Trip cmd → **52A↓** (trip/backup); `0` otherwise |
 | `trip_travel_ms` | **52A↓** → **52B↑** (trip/backup); `0` otherwise |
@@ -220,14 +181,16 @@ Per-event timing and RMS tables use **`operations`** (below). `last_event_*` fie
 | `close_travel_ms` | **52B↓** → **52A↑** on close; `0` otherwise |
 | `total_close_ms` | Close cmd → **52A↑** on close; `0` otherwise |
 | `travel_ms` | Total operation time snapshot at save (`total_trip1_ms`, `total_trip2_ms`, or `total_close_ms`); used for velocity |
-| `arcing_time_ms` | Arc duration when 52A fell inside the capture; otherwise `0` |
-| `iph_peak` | Maximum absolute Iph over the capture (`events.iph_peak`) |
-| `iph_rms` | Iph RMS over the same capture (`events.iph_rms`) |
-| `i2t_increment` | I²t stored for the event; `0` when 52A did not fall inside the capture |
+| `arcing_time_ms` | Stored arc duration for this event (ms). Non-zero only when **52A falls** inside the capture and extinction is confirmed. The arc ends at the confirmed extinction sample. A capture that ends while Iph is still above the arc floor stores 0. Fault, trip, and backup use the same rule |
+| `iph_peak` | Stored maximum \|Iph\| for this capture (`events.iph_peak`), primary amperes. On a fault this is the fault peak |
+| `iph_rms` | Stored Iph RMS over the same capture (`events.iph_rms`) |
+| `i2t_increment` | Stored I²t for this event (A²·s). Integrated when **52A falls**, including when `arcing_time_ms` is 0. The window runs from the interrupt start through the confirmed end. Confirmed extinction ends the window at the extinction sample. With no confirmed extinction the window runs through the last sample. Samples at or below the fault threshold, and samples at the ADC rail, are left out |
 | `stroke_length_m` | Stroke snapshot at save (v19+); else current config at export |
 | `est_velocity_m_s` | `stroke_length_m / (travel_ms / 1000)` when both &gt; 0; else `0` |
 
-**UI column rules (RMS recent table):** Trip/close **time** = `trip_time_ms` or `close_time_ms`; **Travel** = `trip_travel_ms` or `close_travel_ms`; **Total** = `total_trip1_ms` / `total_trip2_ms` / `total_close_ms`. **Fault peak** is `iph_peak` on a `fault` row. **Arc** and **I²t** stay blank when `arcing_time_ms` and `i2t_increment` are 0. Est. velocity uses `travel_ms` (total).
+**Fault peak, arc time, and I²t.** These three values are the numbers already stored when the event was saved. The live page does not calculate them again. `iph_peak` is the highest \|Iph\| in that capture. For a row with `rec_slot` `fault`, the RMS **Fault peak** column shows that value (4 significant digits) when it is greater than 0. If 52A never falls, arc time and I²t are both 0: the fault row still shows the peak, and the **Arc** and **I²t** columns stay blank. When 52A falls, arc time is stored only after a confirmed extinction. I²t is stored on the 52A fall alone. A trip or backup with 52A falling under little current can show a short arc time and an I²t near 0, because samples at or below the fault threshold are left out of the integral.
+
+**Other RMS columns:** Trip/close **time** = `trip_time_ms` or `close_time_ms`; **Travel** = `trip_travel_ms` or `close_travel_ms`; **Total** = `total_trip1_ms` / `total_trip2_ms` / `total_close_ms`. Est. velocity uses `travel_ms` (total).
 
 #### `operations.totals`
 
@@ -257,7 +220,7 @@ Per-event timing and RMS tables use **`operations`** (below). `last_event_*` fie
 | `monitoring_degraded` | bool |
 | `ram` / `nvm` / `adc` | `"normal"` \| `"fault"` |
 | `storage` | `"normal"` \| `"warning"` |
-| `mqtt` | `"not_configured"` (MQTT not wired yet) |
+| `mqtt` | `"not_configured"` (disabled) \| `"normal"` (connected) \| `"fault"` (enabled but not connected) |
 | `time_sync` | `"normal"` \| `"holdover"` \| `"unsynced"` |
 | `calibration` | `"not_configured"` \| `"partial"` \| `"valid"` \| `"fault"` (corrupt / out-of-range cal) |
 | `cal_fault` | `0` / `1` — CRC or range fault on `calibration.json` |
@@ -298,7 +261,7 @@ Response:
 
 **503** `{"ok":false,"error":"no database"}` when httpd has no DB. **500** `db read failed` or `oom` if the query cannot be built.
 
-The feed is `diagnostic_log` only. Operation saves are inserted there too, including a timed-out trip/close/backup, with codes `event.trip`, `event.backup_trip`, `event.close`, `event.fault`, `event.motor_run`. The message says the event completed; it does not repeat `end_not_confirmed`.
+The feed is `diagnostic_log` only. Operation saves are inserted there too, including a timed-out trip/close/backup, with codes `event.trip`, `event.backup_trip`, `event.close`, `event.fault`, `event.motor_run`. The message says the event completed. A fault message includes the stored peak (`peak <iph_peak>`), then `arc <ms> ms` when arc time is greater than 0, then `I2t <value>` when that increment is greater than 0.
 
 Other codes: CBM `cbm.opening_time`, …; RMS `rms.<signal>.high` / `.low`; aux assert message is `52A/52B same state`; startup partial-COMTRADE removal is `comtrade_partial_discarded`. Per-channel ADC saturation is `channel_saturated` (`<signal> saturated. Make sure the connection is proper.`, then `<signal> recovered from saturation`). Open, short, and reverse use this same warning.
 

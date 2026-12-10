@@ -517,19 +517,36 @@ def operations_recent(payload: dict) -> list[dict]:
     return [row for row in recent if isinstance(row, dict)]
 
 
+def event_stamp(row: dict) -> int:
+    """Database trigger time to 1 µs: ``ts_ms`` plus ``ts_us``.
+
+    Older rows omit ``ts_us`` and are treated as 0 µs.
+    """
+    try:
+        millis = int(row.get("ts_ms") or 0)
+    except (TypeError, ValueError):
+        millis = 0
+    try:
+        micros = int(row.get("ts_us") or 0)
+    except (TypeError, ValueError):
+        micros = 0
+    if micros < 0:
+        micros = 0
+    if micros > 999:
+        micros = 999
+    return millis * 1000 + micros
+
+
 def max_recent_ts(payload: dict) -> int:
-    """Highest ``operations.recent[].ts_ms``, or 0 when the list is empty."""
+    """Highest ``event_stamp`` in ``operations.recent``, or 0 when empty."""
     best = 0
     for row in operations_recent(payload):
-        try:
-            best = max(best, int(row.get("ts_ms") or 0))
-        except (TypeError, ValueError):
-            continue
+        best = max(best, event_stamp(row))
     return best
 
 
 def pick_recent_row(payload: dict, before_ts: int | None, slots: tuple[str, ...]) -> dict | None:
-    """Newest row with ``ts_ms`` after ``before_ts``. Earlier slots win.
+    """Newest row with a trigger stamp after ``before_ts``. Earlier slots win.
 
     ``before_ts`` None means the pre-command snapshot failed, so no row
     is treated as new.
@@ -544,10 +561,7 @@ def pick_recent_row(payload: dict, before_ts: int | None, slots: tuple[str, ...]
         slot = str(row.get("rec_slot") or "").lower()
         if slot not in wanted:
             continue
-        try:
-            ts = int(row.get("ts_ms") or 0)
-        except (TypeError, ValueError):
-            continue
+        ts = event_stamp(row)
         if ts <= before_ts:
             continue
         rank = wanted[slot]

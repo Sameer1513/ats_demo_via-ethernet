@@ -40,6 +40,7 @@ from nidaq_controller.mvbcm.live import (
     b7_value,
     fetch_live,
     in_limits,
+    event_stamp,
     max_recent_ts,
     measure,
     operations_recent,
@@ -477,11 +478,7 @@ def _snapshot(fetch, board):
 def _rows_after(payload: dict, before_ts: int) -> list[dict]:
     fresh = []
     for row in operations_recent(payload):
-        try:
-            ts = int(row.get("ts_ms") or 0)
-        except (TypeError, ValueError):
-            continue
-        if ts > before_ts:
+        if event_stamp(row) > before_ts:
             fresh.append(row)
     return fresh
 

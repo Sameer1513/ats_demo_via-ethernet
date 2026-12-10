@@ -379,7 +379,7 @@ def _zero_row(event, key: str, unit: str, wait_error) -> dict:
     ok = measured == 0.0
     note = f"operations.recent.{key}"
     if not ok:
-        note = f"{key} is {measured}; a close does not drop 52A, so this stays 0"
+        note = f"{key} is {measured}; 52A does not fall on a close, so arc time and I2t stay 0"
     return _result("event", key, "0", unit, f"{measured:.3f}", "0", "0", "PASS" if ok else "FAIL", note)
 
 

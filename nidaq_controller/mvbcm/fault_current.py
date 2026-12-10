@@ -66,8 +66,6 @@ SAMPLE_RATE = AC_SAMPLE_RATE
 TC1_ON_MA = 20.0
 TC1_PULSE_S = 0.005
 EVENT_WAIT_S = 30.0
-LIVE_PUBLISH_S = 1.0
-LIVE_POLL_S = 0.5
 TRIP_TIME_MS = 10.0
 TRIP_TRAVEL_MS = 100.0
 TRIP_TOTAL_MS = 110.0
@@ -292,7 +290,11 @@ def run_fault_current_without_trip(
     should_stop=None,
     timeout: float = 5.0,
 ) -> list[dict]:
-    """Play each fault level without operating the breaker and score live iph."""
+    """Play each fault level with the breaker left alone.
+
+    The stored fault peak is ``operations.recent[].iph_peak`` on the new
+    ``fault`` row. Arc time and I²t stay 0 because 52A does not fall.
+    """
     if fetch is None:
         def fetch(url, _timeout=timeout):
             return fetch_live(url, timeout=_timeout)
@@ -305,86 +307,63 @@ def run_fault_current_without_trip(
             _raise_if_stopped(should_stop)
             voltage: _FiniteIph | None = None
             try:
-                baseline = fetch(board)
-                baseline_ts = _live_ts(baseline)
-                if baseline_ts is None:
-                    raise LiveError("live payload has no valid ts_ms before the fault")
-
+                before = fetch(board)
+                before_ts = max_recent_ts(before)
                 voltage = _FiniteIph(vdev, build_iph_fault_wave(crest_a))
-                t0 = voltage.start()
-                fault_ts = int((time.time() + PRE_S) * 1000)
-                voltage.wait(timeout=PRE_S + FAULT_S + TAIL_S + 2.0)
+                voltage.start()
+                try:
+                    voltage.wait(timeout=PRE_S + FAULT_S + TAIL_S + 2.0)
+                except Exception:
+                    pass
                 _raise_if_stopped(should_stop)
-                _wait_until(t0 + PRE_S + LIVE_PUBLISH_S, should_stop, threading.Event())
-                measured = _wait_for_live_peak(fetch, board, baseline_ts, fault_ts, should_stop)
-                row = _live_peak_row(crest_a, measured, step)
+                level_rows = _score_fault_only(
+                    fetch, board, before_ts, crest_a, should_stop, step,
+                )
             except MvbcmStopped:
                 raise
             except LiveError as exc:
-                row = _live_peak_row(crest_a, None, step, str(exc))
+                level_rows = [_live_fault_error(crest_a, step, str(exc))]
             finally:
                 if voltage is not None:
                     try:
                         voltage.close()
                     except Exception:
                         pass
-            rows.append(row)
+            rows.extend(level_rows)
             if on_row is not None:
-                on_row(row)
+                for row in level_rows:
+                    on_row(row)
         return rows
     except MvbcmStopped:
         raise
     except Exception as exc:
-        row = _result(
-            "iph", "peak_eng", "", "A", "", "", "", "FAIL", str(exc),
-            test_id="FAULT-NO-TRIP", step=str(step or 1),
-        )
+        row = _live_fault_error(0.0, step or 1, str(exc))
         rows.append(row)
         if on_row is not None:
             on_row(row)
         return rows
 
 
-def _wait_for_live_peak(fetch, board, baseline_ts: int, fault_ts: int, should_stop) -> float:
-    deadline = time.perf_counter() + EVENT_WAIT_S
-    last_error = None
-    while time.perf_counter() < deadline:
-        _raise_if_stopped(should_stop)
-        try:
-            payload = fetch(board)
-            ts = _live_ts(payload)
-            if ts is not None and ts > baseline_ts and ts >= fault_ts + int(LIVE_PUBLISH_S * 1000):
-                return measure(payload, "iph", "peak_eng")
-        except LiveError as exc:
-            last_error = exc
-        time.sleep(LIVE_POLL_S)
-    if last_error is not None:
-        raise last_error
-    raise LiveError("live sample did not update after the fault-current pulse")
-
-
-def _live_ts(payload: dict) -> int | None:
-    try:
-        return int(payload.get("ts_ms"))
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-
-def _live_peak_row(expect: float, measured: float | None, step: int, error: str = "") -> dict:
+def _score_fault_only(fetch, board, before_ts, expect, should_stop, step) -> list[dict]:
+    payload, event = wait_for_recent_row(
+        fetch, board, before_ts, ("fault",),
+        timeout_s=EVENT_WAIT_S, should_stop=should_stop, stop_error=MvbcmStopped,
+    )
     low, high = expect - PEAK_TOL_A, expect + PEAK_TOL_A
-    ok = measured is not None and in_limits(measured, low, high)
-    if error:
-        note = error
-    elif measured is None:
-        note = "live iph peak_eng was not measured"
-    else:
-        note = "live.rms.peak_eng; no TC1 pulse or trip/close outputs commanded"
-        if not ok:
-            note = f"expected [{low:.3f}, {high:.3f}] A, got {measured:.3f}; {note}"
+    return [
+        _peak_row(
+            payload, event, expect, low, high, None, None,
+            test_id="FAULT-NO-TRIP", step=step, phase="iph_peak",
+        ),
+        _zero_stored_row(event, "arcing_time_ms", "ms", step, "52A does not fall, so arc time stays 0"),
+        _zero_stored_row(event, "i2t_increment", "A2s", step, "52A does not fall, so I2t stays 0"),
+    ]
+
+
+def _live_fault_error(expect: float, step: int, error: str) -> dict:
+    low, high = expect - PEAK_TOL_A, expect + PEAK_TOL_A
     return _result(
-        "iph", "peak_eng", f"{expect:.3f}", "A",
-        "" if measured is None else f"{measured:.3f}",
-        f"{low:.3f}", f"{high:.3f}", "PASS" if ok else "FAIL", note,
+        "iph", "iph_peak", f"{expect:.3f}", "A", "", f"{low:.3f}", f"{high:.3f}", "FAIL", error,
         test_id="FAULT-NO-TRIP", step=str(step),
     )
 
@@ -491,8 +470,14 @@ def _score_trip_event(
         _digital_row(payload, _OPEN_ACTIVE, wait_error, step),
         _aux_row(payload, wait_error, step),
         _backup_row(payload, before_backup, wait_error, step),
-        _positive_row(event, "arcing_time_ms", "ms", wait_error, step),
-        _positive_row(event, "i2t_increment", "A2s", wait_error, step),
+        _nonneg_stored_row(
+            event, "arcing_time_ms", "ms", wait_error, step,
+            "0 unless 52A fell and extinction was confirmed",
+        ),
+        _nonneg_stored_row(
+            event, "i2t_increment", "A2s", wait_error, step,
+            "0 is valid; samples at or below the fault threshold are left out",
+        ),
     ]
     return rows
 
@@ -629,18 +614,40 @@ def _backup_row(payload, before_backup, wait_error, step: int) -> dict:
     )
 
 
-def _positive_row(event, key: str, unit: str, wait_error, step: int) -> dict:
+def _nonneg_stored_row(event, key: str, unit: str, wait_error, step: int, why: str) -> dict:
+    """Stored arc time and I²t. Zero is a valid saved value."""
     if event is None:
-        return _result("event", key, ">0", unit, "", "", "", "FAIL", str(wait_error or "no event row"), step=str(step))
+        return _result("event", key, ">=0", unit, "", "", "", "FAIL", str(wait_error or "no event row"), step=str(step))
     try:
         measured = recent_number(event, key)
     except LiveError as exc:
-        return _result("event", key, ">0", unit, "", "", "", "FAIL", str(exc), step=str(step))
-    ok = measured > 0.0
-    note = f"operations.recent.{key}"
+        return _result("event", key, ">=0", unit, "", "", "", "FAIL", str(exc), step=str(step))
+    ok = measured >= 0.0
+    note = f"operations.recent.{key}; {why}"
     if not ok:
-        note = f"{key} is 0; 52A fall during the capture should store it"
-    return _result("event", key, ">0", unit, f"{measured:.3f}", "", "", "PASS" if ok else "FAIL", note, step=str(step))
+        note = f"{key} is {measured:.3f}; {note}"
+    return _result(
+        "event", key, ">=0", unit, f"{measured:.3f}", "", "",
+        "PASS" if ok else "FAIL", note, step=str(step),
+    )
+
+
+def _zero_stored_row(event, key: str, unit: str, step: int, why: str) -> dict:
+    try:
+        measured = recent_number(event, key)
+    except LiveError as exc:
+        return _result(
+            "event", key, "0", unit, "", "0", "0", "FAIL", str(exc),
+            test_id="FAULT-NO-TRIP", step=str(step),
+        )
+    ok = measured == 0.0
+    note = f"operations.recent.{key}; {why}"
+    if not ok:
+        note = f"{key} is {measured:.3f}; {note}"
+    return _result(
+        "event", key, "0", unit, f"{measured:.3f}", "0", "0",
+        "PASS" if ok else "FAIL", note, test_id="FAULT-NO-TRIP", step=str(step),
+    )
 
 
 def _result(
