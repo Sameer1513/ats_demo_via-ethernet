@@ -34,6 +34,18 @@ SCRIPTS: tuple[Script, ...] = (
     ),
     Script("close_event", "Close event", "Close from open, then score the 30% iph sine.", True),
     Script("motor_run", "Motor run", "imtr held for 1, 3, 5, and 10 s. Scores motor_run_last_ms.", True),
+    Script(
+        "motor_state",
+        "Motor state",
+        "One imtr run. Scores Running, the 24-hour count, I2t, and inrush, then trip/close at zero current.",
+        True,
+    ),
+    Script(
+        "motor_open",
+        "Motor open loop",
+        "Disconnect Imtr first. Open 4-20 mA must read about -5 V and 0 A. Reconnect, then 12 mA must match the scale.",
+        False,
+    ),
     Script("emc", "EMC", "Holds the immunity stimuli and repeats trip/close until Stop.", False),
 )
 
@@ -313,6 +325,33 @@ def _run_motor(ctx: RunContext) -> list[dict]:
     return run_motor_run(ctx.board, **_event_kwargs(ctx, digital=False, voltage=False))
 
 
+def _run_motor_state(ctx: RunContext) -> list[dict]:
+    from nidaq_controller.mvbcm.motor_state import run_motor_state
+
+    return run_motor_state(
+        ctx.board,
+        current_device=ctx.current_device,
+        voltage_device=ctx.voltage_device,
+        on_row=ctx.on_row,
+        should_stop=ctx.should_stop,
+        timeout=ctx.timeout,
+        open_trip=ctx.trip,
+        cleanup_digital=ctx.cleanup_digital,
+    )
+
+
+def _run_motor_open(ctx: RunContext) -> list[dict]:
+    from nidaq_controller.mvbcm.motor_state import run_motor_open
+
+    return run_motor_open(
+        ctx.board,
+        current_device=ctx.current_device,
+        on_row=ctx.on_row,
+        should_stop=ctx.should_stop,
+        timeout=ctx.timeout,
+    )
+
+
 def _run_emc(ctx: RunContext) -> list[dict]:
     from nidaq_controller.mvbcm.emc import run_emc
 
@@ -330,5 +369,7 @@ _RUNNERS: dict[str, Callable[[RunContext], list[dict]]] = {
     "fault_current_no_trip": _run_fault_current_no_trip,
     "close_event": _run_close,
     "motor_run": _run_motor,
+    "motor_state": _run_motor_state,
+    "motor_open": _run_motor_open,
     "emc": _run_emc,
 }

@@ -58,6 +58,8 @@
             <label class="script"><input type="checkbox" value="fault_current_no_trip" checked> <span>Fault current without trip</span> <small>Same four crests. Scores the stored fault peak. 52A does not fall.</small></label>
             <label class="script"><input type="checkbox" value="close_event" checked> <span>Close event</span> <small>Close from open, then score the 30% iph sine.</small></label>
             <label class="script"><input type="checkbox" value="motor_run" checked> <span>Motor run</span> <small>imtr held for 1, 3, 5, and 10 s. Scores motor_run_last_ms.</small></label>
+            <label class="script"><input type="checkbox" value="motor_state" checked> <span>Motor state</span> <small>One imtr run. Scores Running, the 24-hour count, I2t, and inrush, then trip/close at zero current.</small></label>
+            <label class="script"><input type="checkbox" value="motor_open"> <span>Motor open loop</span> <small>Disconnect Imtr first. Open 4-20 mA must read about -5 V and 0 A. Reconnect, then 12 mA must match the scale.</small></label>
         </div>
         <div class="row" style="margin-top:8px;">
             <label>Cycles <input id="cycles" type="number" min="1" value="1" style="width:64px;"></label>
