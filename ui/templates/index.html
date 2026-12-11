@@ -1824,9 +1824,7 @@
             });
             const aoList = mod.ao_channels || [];
             if (aoList.length) {
-                const aoView = localStorage.getItem(`ao_view_${di}_${mi}`) || 'direct';
-                const hideAo = (mod.ao_output_unit === 'current') && aoView === 'test';
-                html += `<div id="ao_direct_ch_${di}_${mi}" style="display:${hideAo ? 'none' : 'block'};">`;
+                html += `<div id="ao_direct_ch_${di}_${mi}">`;
                 aoList.forEach((ch, ci) => {
                     html += renderAoChannelRow(di, mi, ci, ch, mod);
                 });
